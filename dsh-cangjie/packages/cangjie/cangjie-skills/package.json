@@ -1,0 +1,25 @@
+{
+  "name": "@deepseek-ai/dsh-cangjie-skills",
+  "description": "Curated Chinese webnovel genre conventions, power/resource ladders, poison-point checklists, and PlotPilot craft protocols for Cangjie.",
+  "version": "0.2.3-alpha.3",
+  "license": "MIT",
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/types/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./package.json": "./package.json",
+    "./skills/*": "./skills/*"
+  },
+  "files": [
+    "lib/*.js",
+    "lib/**/*.d.ts",
+    "lib/**/*.d.ts.map",
+    "lib/**/*.js.map",
+    "skills",
+    "src"
+  ]
+}

@@ -1,0 +1,84 @@
+# Agent preset cangjie: Foreground Novel Architect & PlotPilot Dispatcher.
+# Keeps leading system prompt immutable; injects novel ledger deltas in-history.
+- insert:
+    - id: preset-cangjie
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: cangjie
+        name: 仓颉小说策划助手
+        description: 擅长流派常识校准、发散提案与红队审毒、无损记忆（LCM）及 PlotPilot 三级纠偏，不代写整章正文。
+        order: 0
+        plugins:
+          - id: cangjie-persona
+            name: '@deepseek-ai/dsh-cangjie-critic'
+            config:
+              role: foreground
+              complete: true
+              suppressRuntimeContext: true
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              customSkillDirs:
+                - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-cangjie-skills/package.json')), 'skills')
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: lcm-tools
+            name: '@deepseek-ai/dsh-cangjie-lcm/tools'
+            config:
+              readOnly: false
+          - id: plotpilot-bridge
+            name: '@deepseek-ai/dsh-cangjie-plotpilot'
+            config:
+              readOnly: false
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-lcm
+                name: '@deepseek-ai/dsh-cangjie-lcm'
+                config:
+                  freshTailCount: 24
+                  minOverflowTailCount: 4
+                  thresholdRatio: 0.8
+                  retainRatio: 0.16
+                  auto: true
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          - id: delegation
+            name: cordis:group
+            group: true
+            isolate:
+              workflowEngine: true
+            config:
+              - id: tool-subagent-control
+                name: '@deepseek-ai/dsh-tool-subagent-control'
+                config:
+                  interrupt: false
+              - id: tool-story-critic
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: story_critic
+                  agentPreset: cangjie-critic
+                  allowedAgentPresets:
+                    - cangjie-critic
+                  maxDepth: 1
+                  modelSelection: true
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000

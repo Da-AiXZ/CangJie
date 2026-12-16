@@ -1,0 +1,58 @@
+# Flutter / Dart / Android builds
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+.pub-cache/
+.pub/
+build/
+app/build/
+app/.dart_tool/
+app/android/.gradle/
+app/android/build/
+app/android/app/build/
+app/android/local.properties
+app/android/**/GeneratedPluginRegistrant.java
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Packaged PRoot binaries & native runtime payloads (generated artifacts)
+*.cjbin
+app/android/app/src/main/assets/runtime/
+app/android/app/src/main/jniLibs/
+runtime-proot/rootfs/
+runtime-proot/*.tar.*
+runtime-proot/*.cjbin
+
+# Node / Python dependencies & caches
+node_modules/
+**/node_modules/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+plotpilot-kernel/tools/
+plotpilot-kernel/data/
+plotpilot-kernel/logs/
+plotpilot-kernel/.env
+
+# Embedded DSH & workspace runtime data
+logs/
+.dsh/
+dsh-home/
+cangjie-data/
+*.sqlite
+*.db
+*.db-wal
+*.db-shm
+
+# Nested vendored git directory & OS junk
+vendor/lossless-claw/
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
