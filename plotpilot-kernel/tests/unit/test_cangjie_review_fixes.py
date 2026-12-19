@@ -874,10 +874,10 @@ def test_cast_service_and_triple_sync_filter_non_person_entities(tmp_path):
     assert all("禁名" not in n and "灯芯灰" not in n and "梦录" not in n for n in names)
 
 
-def test_anti_ai_auditor_flags_choppy_single_sentence_paragraphs():
+def test_anti_ai_auditor_does_not_flag_webnovel_short_paragraphs():
     from application.audit.services.anti_ai_audit import AntiAIAuditor
 
-    short_lines = [f"顾砚停步看了看第{i}页纸上的印痕。" for i in range(18)]
+    short_lines = [f"他停步看了看第{i}页纸上的印痕。" for i in range(18)]
     short_lines.append("顾砚翻过封面，灯焰微微一晃，青矾气息混在潮湿的松烟墨里慢慢散开，照亮了案角那枚干裂的旧印。")
-    report = AntiAIAuditor().scan_chapter("ch_choppy", "\n".join(short_lines))
-    assert any(h.category == "节奏" and "断句体" in h.pattern for h in report.hits)
+    report = AntiAIAuditor().scan_chapter("ch_short", "\n".join(short_lines))
+    assert not any(h.category == "节奏" and "断句体" in h.pattern for h in report.hits)

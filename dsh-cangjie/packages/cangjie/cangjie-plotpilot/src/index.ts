@@ -9,6 +9,8 @@
  * @module @deepseek-ai/dsh-cangjie-plotpilot
  */
 
+import { existsSync, readFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { defineTool, type PreToolDecision } from '@deepseek-ai/dsh-tools'
@@ -50,8 +52,66 @@ export const Config: z<PlotPilotPluginConfig> = z.object({
 })
 
 function getAgentCwd(exec: { readonly agent?: unknown }): string | undefined {
-  const session = (exec.agent as { session?: { meta?: { cwd?: string } } } | undefined)?.session
-  return session?.meta?.cwd
+  const session = (exec.agent as {
+    session?: { header?: { cwd?: string }; meta?: { cwd?: string } }
+  } | undefined)?.session
+  return session?.header?.cwd ?? session?.meta?.cwd
+}
+
+const WORKSPACE_MARKER_FILE = '.cangjie-novel.json'
+
+interface BoundWorkspaceNovel {
+  readonly exactNovelId?: string
+  readonly safeFolder: string
+}
+
+function safeWorkspaceKey(raw: string): string {
+  const cleaned = raw.trim().replace(/[^a-zA-Z0-9_-]/g, '_')
+  return cleaned.length > 0 ? cleaned : 'default'
+}
+
+function resolveBoundWorkspaceNovel(agentCwd: string | undefined): BoundWorkspaceNovel | null {
+  if (agentCwd === undefined || agentCwd.trim().length === 0) return null
+  const abs = resolve(agentCwd.trim())
+  const folderMatch = abs.match(/[/\\]workspaces[/\\]([^/\\]+)$/)
+  const safeFolder = folderMatch?.[1]
+  const markerPath = join(abs, WORKSPACE_MARKER_FILE)
+  if (existsSync(markerPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(markerPath, 'utf8')) as { novelId?: unknown }
+      if (typeof parsed.novelId === 'string' && parsed.novelId.trim().length > 0) {
+        return {
+          exactNovelId: parsed.novelId.trim(),
+          safeFolder: safeFolder ?? safeWorkspaceKey(parsed.novelId),
+        }
+      }
+    } catch {
+      // Fall back to folder slug if marker is unreadable.
+    }
+  }
+  if (safeFolder !== undefined && safeFolder.length > 0) {
+    return { safeFolder }
+  }
+  return null
+}
+
+function matchesBoundNovel(bound: BoundWorkspaceNovel, requestedNovelId: string): boolean {
+  const clean = requestedNovelId.trim()
+  if (clean.length === 0) return false
+  if (bound.exactNovelId !== undefined) return clean === bound.exactNovelId
+  return safeWorkspaceKey(clean) === bound.safeFolder
+}
+
+function assertNovelAllowed(exec: { readonly agent?: unknown }, requestedNovelId: string | undefined, actionLabel: string): void {
+  const bound = resolveBoundWorkspaceNovel(getAgentCwd(exec))
+  if (bound === null) return
+  const target = (requestedNovelId ?? '').trim()
+  if (target.length === 0) {
+    throw new Error(`工作区隔离拦截（${actionLabel}）：当前会话已绑定小说「${bound.exactNovelId ?? bound.safeFolder}」，禁止执行无目标 novel_id 的跨项目操作。`)
+  }
+  if (!matchesBoundNovel(bound, target)) {
+    throw new Error(`工作区隔离拦截（${actionLabel}）：当前会话仅绑定小说「${bound.exactNovelId ?? bound.safeFolder}」，禁止访问或修改其他小说（${target}）。`)
+  }
 }
 
 function asJson<T>(v: T): Record<string, JsonValue> {
@@ -73,11 +133,59 @@ export function apply(ctx: Context, config: PlotPilotPluginConfig = {}): void {
   })
   const readOnly = config.readOnly === true
 
+  // ── Per-Novel Workspace Isolation Gate (applies to BOTH foreground & Critic) ─
+
+  const NOVEL_SCOPED_TOOLS = new Set([
+    'pp_get_story_bible',
+    'pp_read_chapter',
+    'pp_get_blueprint_dag',
+    'pp_get_foreshadow_and_kg',
+    'pp_get_engine_status',
+    'draft_read_plan',
+    'draft_update_section',
+    'draft_publish_plan',
+    'pp_commit_blueprint_plan',
+    'pp_commit_setting_update',
+    'pp_patch_chapter_prose',
+    'pp_revise_chapter_with_hint',
+    'pp_replay_evolution_from',
+    'pp_autopilot_control',
+  ])
+
+  ctx.on('tools/pre-execute', async (exec, next): Promise<PreToolDecision> => {
+    if (!NOVEL_SCOPED_TOOLS.has(exec.name)) {
+      return next()
+    }
+    const bound = resolveBoundWorkspaceNovel(getAgentCwd(exec))
+    if (bound === null) return next()
+    const args = (exec.arguments ?? {}) as Record<string, unknown>
+    const requestedNovelId = typeof args.novel_id === 'string' ? args.novel_id.trim() : ''
+    if (exec.name === 'pp_commit_setting_update' && args.action === 'create_novel') {
+      const payloadNovelId = args.payload && typeof args.payload === 'object'
+        ? String((args.payload as Record<string, unknown>).novel_id ?? '').trim()
+        : ''
+      if (payloadNovelId.length === 0 || !matchesBoundNovel(bound, payloadNovelId)) {
+        return {
+          kind: 'deny',
+          reason: `工作区隔离拦截：当前会话已绑定小说「${bound.exactNovelId ?? bound.safeFolder}」，禁止在当前工作区创建其他小说，请在左侧书库新建项目。`,
+        }
+      }
+      return next()
+    }
+    if (requestedNovelId.length === 0 || !matchesBoundNovel(bound, requestedNovelId)) {
+      return {
+        kind: 'deny',
+        reason: `工作区隔离拦截：当前会话仅绑定小说「${bound.exactNovelId ?? bound.safeFolder}」，禁止访问或修改其他小说（${requestedNovelId || '未指定'}）。`,
+      }
+    }
+    return next()
+  }, { prepend: true })
+
   // ── Read-Only Discovery Tools (shared by Foreground & Red-Team Critic) ────
 
   ctx.tools.register(defineTool({
     name: 'pp_list_novels',
-    description: 'List all novels currently managed by the PlotPilot engine.',
+    description: 'List the novel bound to the current workspace (isolated from other novels).',
     parameters: {},
     output: {
       schema: { type: 'object', additionalProperties: true },
@@ -86,7 +194,17 @@ export function apply(ctx: Context, config: PlotPilotPluginConfig = {}): void {
     isConcurrencySafe: () => true,
     async execute(_args, exec) {
       const novels = await client.listNovels(exec.signal)
-      return asJson({ count: novels.length, novels })
+      const bound = resolveBoundWorkspaceNovel(getAgentCwd(exec))
+      if (bound === null) {
+        return asJson({ count: novels.length, novels })
+      }
+      const filtered = novels.filter((item) => {
+        if (typeof item !== 'object' || item === null) return false
+        const rec = item as Record<string, unknown>
+        const id = String(rec.id ?? rec.novel_id ?? '').trim()
+        return id.length > 0 && matchesBoundNovel(bound, id)
+      })
+      return asJson({ count: filtered.length, novels: filtered, isolated: true })
     },
   }))
 
@@ -105,6 +223,7 @@ export function apply(ctx: Context, config: PlotPilotPluginConfig = {}): void {
     isConcurrencySafe: () => true,
     async execute(rawArgs, exec) {
       const { novel_id } = rawArgs as { novel_id: string }
+      assertNovelAllowed(exec, novel_id, 'pp_get_story_bible')
       return asJson(await client.getStoryBibleSnapshot(novel_id, exec.signal))
     },
   }))
@@ -123,6 +242,7 @@ export function apply(ctx: Context, config: PlotPilotPluginConfig = {}): void {
     isConcurrencySafe: () => true,
     async execute(rawArgs, exec) {
       const { novel_id, chapter_number } = rawArgs as { novel_id: string; chapter_number?: number }
+      assertNovelAllowed(exec, novel_id, 'pp_read_chapter')
       if (chapter_number === undefined) {
         const chapters = await client.listChapters(novel_id, exec.signal)
         return asJson({ count: chapters.length, chapters })
@@ -162,6 +282,7 @@ export function apply(ctx: Context, config: PlotPilotPluginConfig = {}): void {
     isConcurrencySafe: () => true,
     async execute(rawArgs, exec) {
       const { novel_id } = rawArgs as { novel_id: string }
+      assertNovelAllowed(exec, novel_id, 'pp_get_blueprint_dag')
       return asJson(await client.getBlueprintAndDag(novel_id, exec.signal))
     },
   }))
@@ -179,6 +300,7 @@ export function apply(ctx: Context, config: PlotPilotPluginConfig = {}): void {
     isConcurrencySafe: () => true,
     async execute(rawArgs, exec) {
       const { novel_id } = rawArgs as { novel_id: string }
+      assertNovelAllowed(exec, novel_id, 'pp_get_foreshadow_and_kg')
       return asJson(await client.getForeshadowAndKg(novel_id, exec.signal))
     },
   }))
@@ -197,6 +319,7 @@ export function apply(ctx: Context, config: PlotPilotPluginConfig = {}): void {
     isConcurrencySafe: () => true,
     async execute(rawArgs, exec) {
       const { novel_id, ai_session_id } = rawArgs as { novel_id: string; ai_session_id?: string }
+      assertNovelAllowed(exec, novel_id, 'pp_get_engine_status')
       const engineState = await client.getEngineAndSnapshots(novel_id, exec.signal)
       if (ai_session_id !== undefined && ai_session_id.length > 0) {
         const invocation = await client.request('GET', `/api/v1/ai-invocations/${encodeURIComponent(ai_session_id)}`, undefined, exec.signal)
@@ -221,6 +344,7 @@ export function apply(ctx: Context, config: PlotPilotPluginConfig = {}): void {
     isConcurrencySafe: () => true,
     async execute(rawArgs, exec) {
       const { novel_id } = rawArgs as { novel_id: string }
+      assertNovelAllowed(exec, novel_id, 'draft_read_plan')
       const agentCwd = getAgentCwd(exec)
       const paths = resolveDraftPaths({
         ...(agentCwd !== undefined ? { agentCwd } : {}),
@@ -254,7 +378,7 @@ export function apply(ctx: Context, config: PlotPilotPluginConfig = {}): void {
 
   const WRITER_DISPLAY_LABELS: Record<string, string> = {
     pp_commit_blueprint_plan: '批量将立项终稿蓝图（元数据/五维/Bible/伏笔/前三章）写入 PlotPilot 正史库',
-    pp_commit_setting_update: '修改 PlotPilot 正史核心设定（将先自动抓取快照）',
+    pp_commit_setting_update: '修改 PlotPilot 正史核心设定/书名（将先自动抓取快照）',
     pp_patch_chapter_prose: 'Level 1 章节正文局部精确补丁写入（将先自动抓取快照）',
     pp_revise_chapter_with_hint: 'Level 2 章节回滚并写入强约束导航重绘（将先自动抓取快照）',
     pp_replay_evolution_from: 'Level 3 从指定章节回滚重演世界线/伏笔/知识图谱（将先自动抓取快照）',
@@ -345,6 +469,7 @@ export function apply(ctx: Context, config: PlotPilotPluginConfig = {}): void {
     },
     async execute(rawArgs, exec) {
       const args = rawArgs as unknown as Partial<BlueprintPlanDraft> & { novel_id: string; merge_mode?: 'patch' | 'replace' }
+      assertNovelAllowed(exec, args.novel_id, 'draft_update_section')
       const agentCwd = getAgentCwd(exec)
       const paths = resolveDraftPaths({
         ...(agentCwd !== undefined ? { agentCwd } : {}),
@@ -427,6 +552,7 @@ export function apply(ctx: Context, config: PlotPilotPluginConfig = {}): void {
     },
     async execute(rawArgs, exec) {
       const { novel_id, custom_summary } = rawArgs as { novel_id: string; custom_summary?: string }
+      assertNovelAllowed(exec, novel_id, 'draft_publish_plan')
       const agentCwd = getAgentCwd(exec)
       const paths = resolveDraftPaths({
         ...(agentCwd !== undefined ? { agentCwd } : {}),
@@ -504,6 +630,7 @@ export function apply(ctx: Context, config: PlotPilotPluginConfig = {}): void {
     async execute(rawArgs, exec) {
       const args = rawArgs as { user_confirmed: boolean; novel_id: string; plan_hash?: string }
       assertUserConfirmed(args.user_confirmed, `pp_commit_blueprint_plan:${args.novel_id}`)
+      assertNovelAllowed(exec, args.novel_id, 'pp_commit_blueprint_plan')
       const agentCwd = getAgentCwd(exec)
       const paths = resolveDraftPaths({
         ...(agentCwd !== undefined ? { agentCwd } : {}),
@@ -537,7 +664,7 @@ export function apply(ctx: Context, config: PlotPilotPluginConfig = {}): void {
       action: {
         type: 'string',
         required: true,
-        enum: ['create_novel', 'update_worldbuilding', 'add_character', 'add_world_setting', 'add_location', 'add_timeline_note', 'add_style_note', 'add_foreshadow'],
+        enum: ['create_novel', 'rename_novel', 'update_worldbuilding', 'add_character', 'add_world_setting', 'add_location', 'add_timeline_note', 'add_style_note', 'add_foreshadow'],
         description: 'Canonical entity write operation.',
       },
       payload: { type: 'object', required: true, additionalProperties: true, description: 'Exact PlotPilot DTO fields for the chosen action.' },
@@ -558,12 +685,15 @@ export function apply(ctx: Context, config: PlotPilotPluginConfig = {}): void {
       assertUserConfirmed(args.user_confirmed, `pp_commit_setting_update:${args.action}`)
 
       if (args.action === 'create_novel') {
+        const targetId = String(args.payload.novel_id ?? '').trim()
+        assertNovelAllowed(exec, targetId, 'create_novel')
         const created = await client.createNovel(args.payload, exec.signal)
         return asJson({ action: args.action, created })
       }
       if (args.novel_id === undefined || args.novel_id.length === 0) {
         throw new Error(`novel_id is required for action=${args.action}`)
       }
+      assertNovelAllowed(exec, args.novel_id, args.action)
       const id = encodeURIComponent(args.novel_id)
       const snapshotId = await client.createAutoSnapshot(
         args.novel_id,
@@ -575,6 +705,14 @@ export function apply(ctx: Context, config: PlotPilotPluginConfig = {}): void {
 
       let result: unknown
       switch (args.action) {
+        case 'rename_novel': {
+          const newTitle = String(args.payload.title ?? '').trim()
+          if (newTitle.length === 0) {
+            throw new Error('rename_novel requires non-empty payload.title')
+          }
+          result = await client.updateNovel(args.novel_id, { title: newTitle }, exec.signal)
+          break
+        }
         case 'update_worldbuilding':
           result = await client.request('PUT', `/api/v1/novels/${id}/worldbuilding`, args.payload, exec.signal)
           break
@@ -644,6 +782,7 @@ export function apply(ctx: Context, config: PlotPilotPluginConfig = {}): void {
         micro_beats?: unknown[]
       }
       assertUserConfirmed(args.user_confirmed, `Level 1 prose patch ch.${args.chapter_number}`)
+      assertNovelAllowed(exec, args.novel_id, 'pp_patch_chapter_prose')
       const snapshotId = await client.createAutoSnapshot(
         args.novel_id,
         `pre-l1-patch-ch${args.chapter_number}`,
@@ -707,6 +846,7 @@ export function apply(ctx: Context, config: PlotPilotPluginConfig = {}): void {
         trigger_autopilot_start?: boolean
       }
       assertUserConfirmed(args.user_confirmed, `Level 2 chapter constraint revision ch.${args.chapter_number}`)
+      assertNovelAllowed(exec, args.novel_id, 'pp_revise_chapter_with_hint')
 
       const guardSnapshotId = await client.createAutoSnapshot(
         args.novel_id,
@@ -770,6 +910,7 @@ export function apply(ctx: Context, config: PlotPilotPluginConfig = {}): void {
         branch_id?: string
       }
       assertUserConfirmed(args.user_confirmed, `Level 3 replay from ch.${args.chapter_number}`)
+      assertNovelAllowed(exec, args.novel_id, 'pp_replay_evolution_from')
       const guardSnapshotId = await client.createAutoSnapshot(
         args.novel_id,
         `pre-l3-replay-ch${args.chapter_number}`,
@@ -830,6 +971,7 @@ export function apply(ctx: Context, config: PlotPilotPluginConfig = {}): void {
         user_template?: string
       }
       const id = encodeURIComponent(args.novel_id)
+      assertNovelAllowed(exec, args.novel_id, `pp_autopilot_control:${args.action}`)
       const resolveSessionId = async (): Promise<string> => {
         if (args.ai_session_id && args.ai_session_id.trim().length > 0) {
           return args.ai_session_id.trim()

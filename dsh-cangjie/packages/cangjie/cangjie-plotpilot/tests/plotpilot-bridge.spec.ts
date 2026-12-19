@@ -33,7 +33,7 @@ async function startMockPlotPilotServer(): Promise<{
 
       res.setHeader('Content-Type', 'application/json')
       if (method === 'GET' && url === '/api/v1/novels/') {
-        res.end(JSON.stringify([{ id: 'n1', title: '太初劫主' }]))
+        res.end(JSON.stringify([{ id: 'n1', title: '太初劫主' }, { id: 'n2', title: '隔离测试书' }]))
         return
       }
       if (method === 'GET' && url.endsWith('/structure')) {
@@ -127,6 +127,11 @@ async function startMockPlotPilotServer(): Promise<{
       }
       if (method === 'POST' && url === '/api/v1/novels/n1/evolution/replay-from/4') {
         res.end(JSON.stringify({ replayed_from: 4, branch_id: 'main' }))
+        return
+      }
+      if (method === 'PUT' && url === '/api/v1/novels/n1') {
+        const b = (body ?? {}) as { title?: string }
+        res.end(JSON.stringify({ id: 'n1', title: b.title ?? '太初劫主' }))
         return
       }
       if (method === 'PUT' && url === '/api/v1/novels/n1/worldbuilding') {
@@ -667,5 +672,58 @@ describe('PlotPilot bridge plugin', () => {
     expect(res.structure_nodes_committed).toBe(0)
     expect(res.foreshadows_committed).toBe(0)
     void client
+  })
+
+  it('enforces per-novel workspace isolation and supports guarded rename_novel', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'cangjie-iso-'))
+    const wsA = join(root, 'workspaces', 'n1')
+    const { mkdir, writeFile } = await import('node:fs/promises')
+    await mkdir(wsA, { recursive: true })
+    await writeFile(join(wsA, '.cangjie-novel.json'), JSON.stringify({ novelId: 'n1' }), 'utf8')
+    const mock = await startMockPlotPilotServer()
+    const ctx = new Context()
+    onTestFinished(async () => {
+      await ctx.fiber.dispose()
+      await mock.close()
+      await rm(root, { recursive: true, force: true })
+    })
+
+    await mountAgentLoopTestDependencies(ctx)
+    ctx.provide('approval' as never)
+    ctx.set('approval' as never, {
+      request: async () => 'allowed-once',
+    } as never)
+    await ctx.plugin(plotpilotPlugin, { baseUrl: mock.baseUrl, readOnly: false })
+
+    const listed = await execTool(ctx, 'pp_list_novels', {}, wsA)
+    expect(listed.isError).toBe(false)
+    const listedVal = listed.value as { count: number; novels: Array<{ id: string }>; isolated?: boolean }
+    expect(listedVal.isolated).toBe(true)
+    expect(listedVal.count).toBe(1)
+    expect(listedVal.novels.map(n => n.id)).toEqual(['n1'])
+
+    const crossRead = await execTool(ctx, 'pp_read_chapter', { novel_id: 'n2' }, wsA)
+    expect(crossRead.isError).toBe(true)
+    expect(JSON.stringify(crossRead.content ?? crossRead.value)).toContain('工作区隔离拦截')
+
+    const crossRename = await execTool(ctx, 'pp_commit_setting_update', {
+      user_confirmed: true,
+      novel_id: 'n2',
+      action: 'rename_novel',
+      payload: { title: '篡改书名' },
+    }, wsA)
+    expect(crossRename.isError).toBe(true)
+
+    const renamed = await execTool(ctx, 'pp_commit_setting_update', {
+      user_confirmed: true,
+      novel_id: 'n1',
+      action: 'rename_novel',
+      payload: { title: '定稿书名' },
+    }, wsA)
+    expect(renamed.isError).toBe(false)
+    const callTrail = mock.calls.map(c => `${c.method} ${c.url}`)
+    expect(callTrail).toContain('POST /api/v1/novels/n1/snapshots')
+    const putNovelCall = mock.calls.find(c => c.method === 'PUT' && c.url === '/api/v1/novels/n1')
+    expect(putNovelCall?.body).toEqual({ title: '定稿书名' })
   })
 })

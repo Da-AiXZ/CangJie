@@ -1269,6 +1269,136 @@ class _TypingPlaceholderState extends State<_TypingPlaceholder>
   }
 }
 
+class _CappedScrollPane extends StatefulWidget {
+  final double maxHeight;
+  final Widget child;
+  final bool autoFollowBottom;
+  final bool resetToBottomTrigger;
+  final bool contentChanged;
+  final Color fadeColor;
+  final Color fadeTransparentColor;
+
+  const _CappedScrollPane({
+    required this.maxHeight,
+    required this.child,
+    this.autoFollowBottom = false,
+    this.resetToBottomTrigger = false,
+    this.contentChanged = false,
+    this.fadeColor = CangjieColors.bg,
+    this.fadeTransparentColor = const Color.fromRGBO(244, 244, 246, 0),
+  });
+
+  @override
+  State<_CappedScrollPane> createState() => _CappedScrollPaneState();
+}
+
+class _CappedScrollPaneState extends State<_CappedScrollPane> {
+  final ScrollController _controller = ScrollController();
+  bool _atEnd = true;
+  bool _autoFollow = true;
+  bool _pointerDown = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller.addListener(_syncAtEnd);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _syncAtEnd());
+  }
+
+  void _syncAtEnd() {
+    if (!mounted || !_controller.hasClients) return;
+    final pos = _controller.position;
+    final end = pos.maxScrollExtent - pos.pixels <= 3.0;
+    if (end != _atEnd) {
+      setState(() => _atEnd = end);
+    }
+    if (_pointerDown && !end) {
+      _autoFollow = false;
+    } else if (end && !_autoFollow) {
+      _autoFollow = true;
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _CappedScrollPane oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.resetToBottomTrigger && !oldWidget.resetToBottomTrigger) {
+      _autoFollow = true;
+    }
+    if (widget.autoFollowBottom &&
+        (widget.resetToBottomTrigger || widget.contentChanged) &&
+        _autoFollow) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_controller.hasClients || !_autoFollow) return;
+        _controller.jumpTo(_controller.position.maxScrollExtent);
+        _syncAtEnd();
+      });
+    } else if (widget.contentChanged || widget.resetToBottomTrigger) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _syncAtEnd());
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.removeListener(_syncAtEnd);
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxHeight: widget.maxHeight),
+      child: NotificationListener<ScrollMetricsNotification>(
+        onNotification: (_) {
+          WidgetsBinding.instance.addPostFrameCallback((_) => _syncAtEnd());
+          return false;
+        },
+        child: Stack(
+          children: [
+            Listener(
+              onPointerDown: (_) => _pointerDown = true,
+              onPointerUp: (_) => _pointerDown = false,
+              onPointerCancel: (_) => _pointerDown = false,
+              child: Scrollbar(
+                controller: _controller,
+                thickness: 3,
+                radius: const Radius.circular(2),
+                child: SingleChildScrollView(
+                  controller: _controller,
+                  padding: const EdgeInsets.only(right: 8),
+                  child: widget.child,
+                ),
+              ),
+            ),
+            if (!_atEnd)
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 0,
+                height: 22,
+                child: IgnorePointer(
+                  child: Container(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [
+                          widget.fadeTransparentColor,
+                          widget.fadeColor,
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _TraceRowWidget extends StatefulWidget {
   final TraceEntry trace;
   final VoidCallback onToggle;
@@ -1280,54 +1410,20 @@ class _TraceRowWidget extends StatefulWidget {
 }
 
 class _TraceRowWidgetState extends State<_TraceRowWidget> {
-  final ScrollController _thinkScroll = ScrollController();
-  bool _atEnd = false;
-  bool _thinkAutoFollow = true;
-  bool _thinkPointerDown = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _thinkScroll.addListener(_onThinkScroll);
-  }
-
-  void _onThinkScroll() {
-    if (!_thinkScroll.hasClients) return;
-    final end =
-        _thinkScroll.position.maxScrollExtent - _thinkScroll.offset <= 3;
-    if (end != _atEnd) setState(() => _atEnd = end);
-    if (_thinkPointerDown && !end) {
-      _thinkAutoFollow = false;
-    } else if (end && !_thinkAutoFollow) {
-      _thinkAutoFollow = true;
-    }
-  }
+  bool _justOpened = false;
+  bool _contentGrew = false;
 
   @override
   void didUpdateWidget(covariant _TraceRowWidget oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final justOpened = !oldWidget.trace.isOpen && widget.trace.isOpen;
-    final contentGrew = (widget.trace.thinkContent?.length ?? 0) !=
-        (oldWidget.trace.thinkContent?.length ?? 0);
-    if (justOpened) {
-      _thinkAutoFollow = true;
-    }
-    if (widget.trace.isOpen &&
-        widget.trace.kind == TraceKind.thinking &&
-        (justOpened || (widget.trace.isStreaming && contentGrew)) &&
-        _thinkAutoFollow) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || !_thinkScroll.hasClients || !_thinkAutoFollow) return;
-        _thinkScroll.jumpTo(_thinkScroll.position.maxScrollExtent);
-      });
-    }
-  }
-
-  @override
-  void dispose() {
-    _thinkScroll.removeListener(_onThinkScroll);
-    _thinkScroll.dispose();
-    super.dispose();
+    _justOpened = !oldWidget.trace.isOpen && widget.trace.isOpen;
+    final oldLen = (oldWidget.trace.thinkContent?.length ?? 0) +
+        (oldWidget.trace.toolInput?.length ?? 0) +
+        (oldWidget.trace.toolOutput?.length ?? 0);
+    final newLen = (widget.trace.thinkContent?.length ?? 0) +
+        (widget.trace.toolInput?.length ?? 0) +
+        (widget.trace.toolOutput?.length ?? 0);
+    _contentGrew = newLen != oldLen;
   }
 
   Widget _leadingIcon(bool open) {
@@ -1494,56 +1590,21 @@ class _TraceRowWidgetState extends State<_TraceRowWidget> {
   Widget _buildFoldBody() {
     switch (widget.trace.kind) {
       case TraceKind.thinking:
+        final thinkText = widget.trace.thinkContent ?? '';
         return Padding(
           padding: const EdgeInsets.fromLTRB(25, 1, 2, 10),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxHeight: 13.0 * 1.75 * 6),
-            child: Stack(
-              children: [
-                Listener(
-                  onPointerDown: (_) => _thinkPointerDown = true,
-                  onPointerUp: (_) => _thinkPointerDown = false,
-                  onPointerCancel: (_) => _thinkPointerDown = false,
-                  child: Scrollbar(
-                    controller: _thinkScroll,
-                    thickness: 3,
-                    radius: const Radius.circular(2),
-                    child: SingleChildScrollView(
-                      controller: _thinkScroll,
-                      padding: const EdgeInsets.only(right: 8),
-                      child: Text(
-                        widget.trace.thinkContent ?? '',
-                        style: const TextStyle(
-                          fontSize: 13,
-                          height: 1.75,
-                          color: Color(0xFF41414B),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                if (!_atEnd)
-                  Positioned(
-                    left: 0,
-                    right: 0,
-                    bottom: 0,
-                    height: 22,
-                    child: IgnorePointer(
-                      child: Container(
-                        decoration: const BoxDecoration(
-                          gradient: LinearGradient(
-                            begin: Alignment.topCenter,
-                            end: Alignment.bottomCenter,
-                            colors: [
-                              Color.fromRGBO(244, 244, 246, 0),
-                              CangjieColors.bg,
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-              ],
+          child: _CappedScrollPane(
+            maxHeight: 13.0 * 1.75 * 6,
+            autoFollowBottom: widget.trace.isStreaming,
+            resetToBottomTrigger: widget.trace.isOpen && _justOpened,
+            contentChanged: _contentGrew,
+            child: Text(
+              thinkText.isEmpty && widget.trace.isStreaming ? '正在生成思考内容…' : thinkText,
+              style: const TextStyle(
+                fontSize: 13,
+                height: 1.75,
+                color: Color(0xFF41414B),
+              ),
             ),
           ),
         );
@@ -1580,13 +1641,20 @@ class _TraceRowWidgetState extends State<_TraceRowWidget> {
                       color: const Color.fromRGBO(20, 22, 30, 0.035),
                     ),
                   ),
-                  child: Text(
-                    widget.trace.toolInput ?? '',
-                    style: const TextStyle(
-                      fontFamily: 'monospace',
-                      fontSize: 11.5,
-                      height: 1.65,
-                      color: Color(0xFF3D3D47),
+                  child: _CappedScrollPane(
+                    maxHeight: 11.5 * 1.65 * 8,
+                    resetToBottomTrigger: widget.trace.isOpen && _justOpened,
+                    contentChanged: _contentGrew,
+                    fadeColor: const Color(0xFFE7E7EA),
+                    fadeTransparentColor: const Color(0x00E7E7EA),
+                    child: Text(
+                      widget.trace.toolInput ?? '',
+                      style: const TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 11.5,
+                        height: 1.65,
+                        color: Color(0xFF3D3D47),
+                      ),
                     ),
                   ),
                 ),
@@ -1604,12 +1672,17 @@ class _TraceRowWidgetState extends State<_TraceRowWidget> {
                     style: TextStyle(fontSize: 10.5, color: Color(0xFFA3A3AE)),
                   ),
                 ),
-                Text(
-                  widget.trace.toolOutput ?? '',
-                  style: const TextStyle(
-                    fontSize: 12.5,
-                    height: 1.65,
-                    color: Color(0xFF4B4B56),
+                _CappedScrollPane(
+                  maxHeight: 12.5 * 1.65 * 8,
+                  resetToBottomTrigger: widget.trace.isOpen && _justOpened,
+                  contentChanged: _contentGrew,
+                  child: Text(
+                    widget.trace.toolOutput ?? '',
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      height: 1.65,
+                      color: Color(0xFF4B4B56),
+                    ),
                   ),
                 ),
               ],

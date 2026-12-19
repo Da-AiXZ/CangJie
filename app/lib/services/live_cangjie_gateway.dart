@@ -32,6 +32,7 @@ class DshTurnEvent {
 }
 
 class LiveNovelSnapshot {
+  final String? novelTitle;
   final List<ChapterItem> chapters;
   final List<CharacterProfile> characters;
   final List<WorldDimensionItem> worldDimensions;
@@ -49,6 +50,7 @@ class LiveNovelSnapshot {
   final double plotPilotCacheHitRate;
 
   const LiveNovelSnapshot({
+    this.novelTitle,
     this.chapters = const [],
     this.characters = const [],
     this.worldDimensions = const [],
@@ -996,6 +998,7 @@ class LiveCangjieGateway {
       plotpilot.getWorldbuilding(novelId),
       plotpilot.getStoryStructure(novelId),
       plotpilot.listBreakpoints(novelId),
+      plotpilot.getNovel(novelId).catchError((_) => <String, dynamic>{}),
     ]);
     final kv = results[0] as Map<String, dynamic>;
     final stats = (kv['stats'] as Map?)?.cast<String, dynamic>() ?? const {};
@@ -1201,7 +1204,12 @@ class LiveCangjieGateway {
                 '')
             .trim();
 
+    final novelMeta = results[12] as Map<String, dynamic>;
+    final fetchedTitle = (novelMeta['title'] as String?)?.trim();
     return LiveNovelSnapshot(
+      novelTitle: (fetchedTitle != null && fetchedTitle.isNotEmpty)
+          ? fetchedTitle
+          : null,
       chapters: chapters,
       characters: characters,
       worldDimensions: worldDimensions,
@@ -1472,6 +1480,7 @@ class LiveCangjieGateway {
   Stream<DshTurnEvent> sendChatPrompt({
     required String convId,
     required String novelId,
+    String? novelTitle,
     required String promptText,
     required List<RefAttachment> refs,
     required List<ProviderConfig> providers,
@@ -1588,7 +1597,11 @@ class LiveCangjieGateway {
     final refBlock = refs.isEmpty
         ? ''
         : '${refs.map((r) => '[引用:${r.label}] ${r.payload ?? ""}').join('\n')}\n\n';
-    final fullPrompt = '[当前PlotPilot项目ID: $novelId]\n$refBlock$promptText';
+    final cleanTitle = (novelTitle ?? '').trim();
+    final contextHeader = cleanTitle.isNotEmpty
+        ? '[当前项目书名: 《$cleanTitle》 | PlotPilot项目ID: $novelId | 对话中请只称呼书名，勿向用户直呼内部ID；仅允许操作本项目，禁止跨小说读写]'
+        : '[PlotPilot项目ID: $novelId | 对话中请勿向用户直呼内部ID；仅允许操作本项目，禁止跨小说读写]';
+    final fullPrompt = '$contextHeader\n$refBlock$promptText';
 
     final streamSubController = StreamController<DshTurnEvent>();
     String? lastAttemptError;

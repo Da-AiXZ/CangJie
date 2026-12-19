@@ -6,6 +6,8 @@
  * @module @deepseek-ai/dsh-cangjie-lcm/tools
  */
 
+import { existsSync, readFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
@@ -46,6 +48,80 @@ const ledgerProjectionSchema = zod.object({
   injectedLedgerVersion: zod.number(),
   lastSeq: zod.number().nullable(),
 })
+
+const WORKSPACE_MARKER_FILE = '.cangjie-novel.json'
+
+interface BoundWorkspaceNovel {
+  readonly exactNovelId?: string
+  readonly safeFolder: string
+}
+
+function getAgentCwd(exec: { readonly agent?: unknown }): string | undefined {
+  const session = (exec.agent as {
+    session?: { header?: { cwd?: string }; meta?: { cwd?: string } }
+  } | undefined)?.session
+  return session?.header?.cwd ?? session?.meta?.cwd
+}
+
+function safeWorkspaceKey(raw: string): string {
+  const cleaned = raw.trim().replace(/[^a-zA-Z0-9_-]/g, '_')
+  return cleaned.length > 0 ? cleaned : 'default'
+}
+
+function resolveBoundWorkspaceNovel(agentCwd: string | undefined): BoundWorkspaceNovel | null {
+  if (agentCwd === undefined || agentCwd.trim().length === 0) return null
+  const abs = resolve(agentCwd.trim())
+  const folderMatch = abs.match(/[/\\]workspaces[/\\]([^/\\]+)$/)
+  const safeFolder = folderMatch?.[1]
+  const markerPath = join(abs, WORKSPACE_MARKER_FILE)
+  if (existsSync(markerPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(markerPath, 'utf8')) as { novelId?: unknown }
+      if (typeof parsed.novelId === 'string' && parsed.novelId.trim().length > 0) {
+        return {
+          exactNovelId: parsed.novelId.trim(),
+          safeFolder: safeFolder ?? safeWorkspaceKey(parsed.novelId),
+        }
+      }
+    } catch {
+      // Fall back to folder slug.
+    }
+  }
+  if (safeFolder !== undefined && safeFolder.length > 0) {
+    return { safeFolder }
+  }
+  return null
+}
+
+function matchesBoundNovel(bound: BoundWorkspaceNovel, requestedNovelId: string): boolean {
+  const clean = requestedNovelId.trim()
+  if (clean.length === 0) return false
+  if (bound.exactNovelId !== undefined) return clean === bound.exactNovelId
+  return safeWorkspaceKey(clean) === bound.safeFolder
+}
+
+function assertLcmNovelAllowed(exec: { readonly agent?: unknown }, explicitNovelId: unknown, actionLabel: string): void {
+  const bound = resolveBoundWorkspaceNovel(getAgentCwd(exec))
+  if (bound === null) return
+  if (typeof explicitNovelId !== 'string' || explicitNovelId.trim().length === 0) return
+  const clean = explicitNovelId.trim()
+  if (!matchesBoundNovel(bound, clean)) {
+    throw new Error(`工作区隔离拦截（${actionLabel}）：当前会话仅绑定小说「${bound.exactNovelId ?? bound.safeFolder}」，禁止跨小说检索或写入（${clean}）。`)
+  }
+}
+
+function isSummaryAccessibleToSession(
+  store: LcmStore,
+  summarySessionId: string,
+  currentSessionId: string | undefined,
+  bound: BoundWorkspaceNovel | null,
+): boolean {
+  if (currentSessionId !== undefined && summarySessionId === currentSessionId) return true
+  if (bound === null) return true
+  const owner = store.getSessionNovelBinding(summarySessionId)
+  if (owner === null) return false
+  return matchesBoundNovel(bound, owner.novelId)
+}
 
 function resolveNovelIdForCall(
   store: LcmStore,
@@ -179,6 +255,11 @@ export async function apply(ctx: Context, config: LcmToolsConfig = {}): Promise<
         limit?: number
       }
       const sessionId = exec.agent?.session.id
+      const bound = resolveBoundWorkspaceNovel(getAgentCwd(exec))
+      if (bound !== null && args.all_conversations === true) {
+        throw new Error(`工作区隔离拦截（lcm_grep）：当前会话仅绑定小说「${bound.exactNovelId ?? bound.safeFolder}」，禁止使用 all_conversations 跨小说检索。`)
+      }
+      assertLcmNovelAllowed(exec, args.novel_id, 'lcm_grep')
       const novelId = resolveNovelIdForCall(store, args.novel_id, sessionId, config.defaultNovelId)
       const matches = store.grep({
         pattern: args.pattern,
@@ -186,7 +267,7 @@ export async function apply(ctx: Context, config: LcmToolsConfig = {}): Promise<
         ...(args.scope !== undefined ? { scope: args.scope } : {}),
         ...(sessionId !== undefined ? { sessionId } : {}),
         ...(novelId !== undefined ? { novelId } : {}),
-        ...(args.all_conversations !== undefined ? { allConversations: args.all_conversations } : {}),
+        ...(bound === null && args.all_conversations !== undefined ? { allConversations: args.all_conversations } : {}),
         limit: args.limit ?? 30,
       })
       return asJson({ count: matches.length, matches })
@@ -204,11 +285,15 @@ export async function apply(ctx: Context, config: LcmToolsConfig = {}): Promise<
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
     },
     isConcurrencySafe: () => true,
-    async execute(rawArgs) {
+    async execute(rawArgs, exec) {
       const args = rawArgs as { summary_id: string }
       const described = store.describeSummary(args.summary_id)
       if (described === null) {
         return asJson({ found: false, summary_id: args.summary_id })
+      }
+      const bound = resolveBoundWorkspaceNovel(getAgentCwd(exec))
+      if (!isSummaryAccessibleToSession(store, described.conversationSessionId, exec.agent?.session.id, bound)) {
+        throw new Error(`工作区隔离拦截（lcm_describe）：摘要 ${args.summary_id} 不属于当前小说工作区。`)
       }
       return asJson({ found: true, summary: described })
     },
@@ -239,6 +324,15 @@ export async function apply(ctx: Context, config: LcmToolsConfig = {}): Promise<
         include_messages?: boolean
       }
       const sessionId = exec.agent?.session.id
+      const bound = resolveBoundWorkspaceNovel(getAgentCwd(exec))
+      if (bound !== null && args.summary_ids !== undefined && args.summary_ids.length > 0) {
+        for (const sid of args.summary_ids) {
+          const desc = store.describeSummary(sid)
+          if (desc !== null && !isSummaryAccessibleToSession(store, desc.conversationSessionId, sessionId, bound)) {
+            throw new Error(`工作区隔离拦截（lcm_expand）：摘要 ${sid} 不属于当前小说工作区。`)
+          }
+        }
+      }
       const result = store.expandSummaries({
         ...(args.summary_ids !== undefined ? { summaryIds: args.summary_ids } : {}),
         ...(args.query !== undefined ? { query: args.query } : {}),
@@ -266,6 +360,7 @@ export async function apply(ctx: Context, config: LcmToolsConfig = {}): Promise<
     isConcurrencySafe: () => true,
     async execute(rawArgs, exec) {
       const args = rawArgs as { novel_id?: string; include_retired?: boolean }
+      assertLcmNovelAllowed(exec, args.novel_id, 'ledger_query')
       const novelId = resolveNovelIdForCall(store, args.novel_id, exec.agent?.session.id, config.defaultNovelId)
       if (novelId === undefined) {
         return asJson({ bound: false, message: '当前会话尚未绑定 novel_id。' })
@@ -294,6 +389,7 @@ export async function apply(ctx: Context, config: LcmToolsConfig = {}): Promise<
         if (sessionId === undefined) throw new Error('ledger_bind_novel requires an active agent session')
         const cleanNovelId = args.novel_id.trim()
         if (!cleanNovelId) throw new Error('ledger_bind_novel: novel_id must not be empty')
+        assertLcmNovelAllowed(exec, cleanNovelId, 'ledger_bind_novel')
         const binding = store.bindSessionNovel(sessionId, cleanNovelId, args.novel_title)
         const ledger = store.queryLedger(binding.novelId)
         return asJson({ binding, ledger })
@@ -334,6 +430,7 @@ export async function apply(ctx: Context, config: LcmToolsConfig = {}): Promise<
           novel_id?: string
         }
         const sessionId = exec.agent?.session.id
+        assertLcmNovelAllowed(exec, args.novel_id, 'ledger_record')
         const novelId = resolveNovelIdForCall(store, args.novel_id, sessionId, config.defaultNovelId)
         if (novelId === undefined) {
           throw new Error('ledger_record: no novel_id provided or bound to this session; call ledger_bind_novel first')
@@ -381,6 +478,7 @@ export async function apply(ctx: Context, config: LcmToolsConfig = {}): Promise<
           novel_id?: string
         }
         const sessionId = exec.agent?.session.id
+        assertLcmNovelAllowed(exec, args.novel_id, 'ledger_update_stage')
         const novelId = resolveNovelIdForCall(store, args.novel_id, sessionId, config.defaultNovelId)
         if (novelId === undefined) {
           throw new Error('ledger_update_stage: no novel_id provided or bound to this session; call ledger_bind_novel first')

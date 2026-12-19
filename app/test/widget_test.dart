@@ -734,6 +734,97 @@ void main() {
     );
     expect(pendingNovel.markChar, '天');
   });
+
+  testWidgets(
+      'Thinking trace toggles open while streaming and tool output is capped inside scrollable pane',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({});
+    tester.view.physicalSize = const Size(393, 852);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+    final c = CangjieController(enableLiveRuntime: false);
+    addTearDown(c.dispose);
+    final thinkTrace = TraceEntry(
+      id: 't_live_think',
+      kind: TraceKind.thinking,
+      title: '思考',
+      excerpt: '推演开头',
+      thinkContent: '第一行思考\n第二行思考',
+      isOpen: false,
+      isStreaming: true,
+    );
+    final longOutput = List.generate(30, (i) => '输出第 ${i + 1} 行数据').join('\n');
+    final toolTrace = TraceEntry(
+      id: 't_long_tool',
+      kind: TraceKind.tool,
+      title: 'pp_read_chapter',
+      excerpt: '{"novel_id":"n1"}',
+      toolInput: '{"novel_id":"n1"}',
+      toolOutput: longOutput,
+      isOpen: false,
+      isStreaming: false,
+    );
+    c.activeConversation.messages.add(ChatMessage(
+      id: 'm_stream_toggle',
+      role: MessageRole.assistant,
+      segments: [
+        ChatSegment(traces: [thinkTrace, toolTrace]),
+      ],
+      traces: [thinkTrace, toolTrace],
+      isTyping: true,
+    ));
+    await tester.pumpWidget(MaterialApp(home: HomeShell(controller: c)));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 800));
+    await tester.pump(const Duration(milliseconds: 800));
+
+    // Tap thinking row while streaming — must open and stay open even if message/trace instances rebuild.
+    await tester.tap(find.text('思考'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    final rebuiltThink = TraceEntry(
+      id: 't_live_think',
+      kind: TraceKind.thinking,
+      title: '思考',
+      excerpt: '推演更新',
+      thinkContent: '第一行思考\n第二行思考\n第三行流式追加',
+      isOpen: false,
+      isStreaming: true,
+    );
+    final msgIdx = c.activeConversation.messages.length - 1;
+    c.activeConversation.messages[msgIdx] = ChatMessage(
+      id: 'm_stream_toggle',
+      role: MessageRole.assistant,
+      segments: [
+        ChatSegment(traces: [rebuiltThink, toolTrace]),
+      ],
+      traces: [rebuiltThink, toolTrace],
+      isTyping: true,
+    );
+    // Toggling via controller mirrors live streaming updates using authoritative open-state tracking.
+    c.toggleTraceOpen(c.activeConversation.messages[msgIdx], 't_live_think');
+    c.toggleTraceOpen(c.activeConversation.messages[msgIdx], 't_live_think');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(find.text('第一行思考\n第二行思考\n第三行流式追加'), findsOneWidget);
+
+    // Open tool row and verify output sits inside a capped scrollable box (< 220px tall for 30 lines).
+    await tester.tap(find.text('pp_read_chapter'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    final outTextFinder = find.textContaining('输出第 1 行数据');
+    expect(outTextFinder, findsOneWidget);
+    final scrollAncestor = find.ancestor(
+      of: outTextFinder,
+      matching: find.byType(SingleChildScrollView),
+    );
+    expect(scrollAncestor, findsWidgets);
+    final paneBox = tester.getSize(scrollAncestor.first);
+    expect(paneBox.height, lessThan(220.0));
+  });
 }
 
 class _FakeRefreshGateway extends LiveCangjieGateway {

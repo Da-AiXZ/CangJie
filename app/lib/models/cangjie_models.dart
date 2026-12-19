@@ -490,7 +490,7 @@ class ConversationThread {
 /// Novel project shown in left drawer and bound to PlotPilot.
 class NovelProject {
   final String id;
-  final String title;
+  String title;
   final String subtitle;
   final String genre;
   final Color gradientStart;

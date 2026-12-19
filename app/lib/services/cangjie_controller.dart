@@ -166,6 +166,7 @@ class CangjieController extends ChangeNotifier {
   bool _isPolling = false;
   int _refreshSeq = 0;
   final Set<String> _committingPlanIds = {};
+  final Set<String> _openTraceKeys = {};
   StreamSubscription<({String eventId, List<AskQuestionItem> questions})>?
       _askSub;
   StreamSubscription<String>? _askCancelSub;
@@ -1085,7 +1086,7 @@ class CangjieController extends ChangeNotifier {
           toolInput: t.toolInput,
           toolOutput: t.toolOutput,
           completedTasks: t.completedTasks,
-          isOpen: t.isOpen,
+          isOpen: _openTraceKeys.contains('$aiId::${t.id}'),
           isStreaming: false,
         );
       }
@@ -1122,6 +1123,9 @@ class CangjieController extends ChangeNotifier {
           blocks = seg.fallbackBlocks;
         }
         if (seg.traces.isEmpty && blocks.isEmpty) continue;
+        for (final t in seg.traces) {
+          t.isOpen = _openTraceKeys.contains('$aiId::${t.id}');
+        }
         builtSegments.add(ChatSegment(
           traces: List<TraceEntry>.from(seg.traces),
           blocks: blocks,
@@ -1166,9 +1170,11 @@ class CangjieController extends ChangeNotifier {
     }
 
     try {
+      final convNovel = novels.where((n) => n.id == conv.novelId).firstOrNull;
       await for (final ev in lg.sendChatPrompt(
         convId: conv.id,
         novelId: conv.novelId,
+        novelTitle: convNovel?.title,
         promptText: text.isEmpty ? '请帮我处理引用的内容' : text,
         refs: refs,
         providers: providers,
@@ -1206,7 +1212,7 @@ class CangjieController extends ChangeNotifier {
                   title: '思考',
                   excerpt: '开始推演…',
                   thinkContent: '',
-                  isOpen: false,
+                  isOpen: _openTraceKeys.contains('$aiId::$thinkKey'),
                   isStreaming: true,
                 ),
               );
@@ -1238,7 +1244,7 @@ class CangjieController extends ChangeNotifier {
                   toolInput: old.toolInput,
                   toolOutput: old.toolOutput,
                   completedTasks: old.completedTasks,
-                  isOpen: old.isOpen,
+                  isOpen: _openTraceKeys.contains('$aiId::${old.id}'),
                   isStreaming: false,
                 );
               }
@@ -1249,7 +1255,7 @@ class CangjieController extends ChangeNotifier {
               title: '思考',
               excerpt: compactExcerpt(thinkText),
               thinkContent: thinkText,
-              isOpen: idx >= 0 ? seg.traces[idx].isOpen : false,
+              isOpen: _openTraceKeys.contains('$aiId::$thinkKey'),
               isStreaming: !ev.replace,
             );
             final wasEmpty =
@@ -1284,7 +1290,7 @@ class CangjieController extends ChangeNotifier {
               excerpt: inputStr.trim().isEmpty ? '准备调用…' : compactExcerpt(inputStr),
               toolInput: inputStr,
               toolOutput: old?.toolOutput,
-              isOpen: old?.isOpen ?? false,
+              isOpen: _openTraceKeys.contains('$aiId::$tid'),
               isStreaming: true,
             );
             if (existingIdx >= 0) {
@@ -1317,7 +1323,7 @@ class CangjieController extends ChangeNotifier {
               excerpt: compactExcerpt(inputStr),
               toolInput: inputStr,
               toolOutput: old?.toolOutput,
-              isOpen: old?.isOpen ?? false,
+              isOpen: _openTraceKeys.contains('$aiId::$tid'),
               isStreaming: old?.toolOutput == null,
             );
             if (existingIdx >= 0) {
@@ -1355,7 +1361,7 @@ class CangjieController extends ChangeNotifier {
                 toolInput: old.toolInput,
                 toolOutput: ev.toolOutput ?? '已完成',
                 completedTasks: old.completedTasks,
-                isOpen: old.isOpen,
+                isOpen: _openTraceKeys.contains('$aiId::$tid'),
                 isStreaming: false,
               );
             } else {
@@ -1379,6 +1385,22 @@ class CangjieController extends ChangeNotifier {
                   currentPlanCard = PlanCardAttachment.fromToolPayload(
                     (decoded['plan_card'] as Map).cast<String, dynamic>(),
                   );
+                }
+              } catch (_) {}
+            } else if (toolTitle == 'pp_commit_setting_update' &&
+                ev.toolOutput != null) {
+              try {
+                final decoded = jsonDecode(ev.toolOutput!);
+                if (decoded is Map &&
+                    decoded['committed'] == true &&
+                    decoded['action'] == 'rename_novel') {
+                  final res = decoded['result'];
+                  final newTitle = res is Map
+                      ? (res['title']?.toString().trim() ?? '')
+                      : '';
+                  if (newTitle.isNotEmpty) {
+                    _applyRemoteNovelTitle(conv.novelId, newTitle);
+                  }
                 }
               } catch (_) {}
             } else if (toolTitle == 'pp_commit_blueprint_plan' &&
@@ -1474,23 +1496,62 @@ class CangjieController extends ChangeNotifier {
     }
   }
 
+  void _applyRemoteNovelTitle(String novelId, String newTitle) {
+    final clean = newTitle.trim();
+    if (clean.isEmpty) return;
+    final idx = novels.indexWhere((n) => n.id == novelId);
+    if (idx == -1 || novels[idx].title == clean) return;
+    novels[idx].title = clean;
+    unawaited(_persistNovels());
+    notifyListeners();
+  }
+
   void toggleTraceOpen(ChatMessage msg, String traceId) {
-    for (final seg in msg.effectiveSegments) {
-      for (final t in seg.traces) {
-        if (t.id == traceId) {
-          t.isOpen = !t.isOpen;
-          notifyListeners();
-          return;
+    ChatMessage target = msg;
+    for (final n in novels) {
+      for (final c in n.conversations) {
+        final idx = c.messages.indexWhere((m) => m.id == msg.id);
+        if (idx != -1) {
+          target = c.messages[idx];
+          break;
         }
       }
     }
-    for (final t in msg.traces) {
-      if (t.id == traceId) {
-        t.isOpen = !t.isOpen;
-        notifyListeners();
-        return;
+    final openKey = '${target.id}::$traceId';
+    bool? currentOpen;
+    for (final seg in target.effectiveSegments) {
+      for (final t in seg.traces) {
+        if (t.id == traceId) {
+          currentOpen = t.isOpen;
+          break;
+        }
+      }
+      if (currentOpen != null) break;
+    }
+    if (currentOpen == null) {
+      for (final t in target.traces) {
+        if (t.id == traceId) {
+          currentOpen = t.isOpen;
+          break;
+        }
       }
     }
+    if (currentOpen == null) return;
+    final nextOpen = !(_openTraceKeys.contains(openKey) ? true : currentOpen);
+    if (nextOpen) {
+      _openTraceKeys.add(openKey);
+    } else {
+      _openTraceKeys.remove(openKey);
+    }
+    for (final seg in target.effectiveSegments) {
+      for (final t in seg.traces) {
+        if (t.id == traceId) t.isOpen = nextOpen;
+      }
+    }
+    for (final t in target.traces) {
+      if (t.id == traceId) t.isOpen = nextOpen;
+    }
+    notifyListeners();
   }
 
   // ===================================================================
@@ -2502,6 +2563,13 @@ class CangjieController extends ChangeNotifier {
       final snap = await lg.fetchNovelSnapshot(targetNovelId);
       if (_disposed || seq != _refreshSeq) return;
       final ws = _workspaceFor(targetNovelId);
+      if (snap.novelTitle != null && snap.novelTitle!.isNotEmpty) {
+        final nIdx = novels.indexWhere((n) => n.id == targetNovelId);
+        if (nIdx != -1 && novels[nIdx].title != snap.novelTitle) {
+          novels[nIdx].title = snap.novelTitle!;
+          unawaited(_persistNovels());
+        }
+      }
       ws.heartbeat.plotPilotCacheHitRate = snap.plotPilotCacheHitRate;
       ws.chapters
         ..clear()

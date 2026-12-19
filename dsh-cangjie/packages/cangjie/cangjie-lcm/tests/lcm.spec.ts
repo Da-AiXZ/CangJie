@@ -389,4 +389,61 @@ describe('Cangjie Lossless Claw Memory (LCM) & Cross-Session Novel Ledger', () =
     expect(expanded.citedSummaryIds).toEqual([sumId])
     expect(() => store.grep({ pattern: '[unclosed', mode: 'regex', sessionId: 's-cjk' })).toThrow('Invalid regex')
   })
+
+  it('blocks cross-novel grep, describe, expand, and ledger access inside a bound novel workspace', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'cangjie-lcm-iso-'))
+    const wsA = join(dir, 'workspaces', 'novel_a')
+    const { mkdir, writeFile } = await import('node:fs/promises')
+    await mkdir(wsA, { recursive: true })
+    await writeFile(join(wsA, '.cangjie-novel.json'), JSON.stringify({ novelId: 'novel_a' }), 'utf8')
+    const dbPath = join(dir, 'lcm.db')
+    const ctx = new Context()
+    onTestFinished(async () => {
+      await ctx.fiber.dispose()
+      await rm(dir, { recursive: true, force: true })
+    })
+
+    await mountAgentLoopTestDependencies(ctx)
+    await ctx.plugin(TokenMeter)
+    ctx.llm.registerAdapter(['mock'], new CapturingSummaryAdapter(16000))
+    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.plugin({ name: 'cangjie-lcm-tools', inject: ['tools', 'agents', 'sessionProjections'], apply: applyLcmTools }, {
+      dbPath,
+      readOnly: false,
+    })
+
+    const agentA = await ctx.agentLoop.create(brandString<SessionId>('conv-a'), { provider: 'mock', model: 'mock' }, { cwd: wsA })
+    const agentB = await ctx.agentLoop.create(brandString<SessionId>('conv-b'), { provider: 'mock', model: 'mock' })
+    const lease = acquireLcmDatabase(dbPath)
+    let sumB = ''
+    try {
+      const store = new LcmStore(lease)
+      store.bindSessionNovel(agentA.session.id, 'novel_a', '甲书')
+      store.bindSessionNovel(agentB.session.id, 'novel_b', '乙书')
+      lease.db.prepare(
+        'INSERT INTO lcm_messages (conversation_id, seq, role, source_kind, content, raw_json, token_count, created_at) VALUES (?, 1, ?, ?, ?, ?, 10, ?)',
+      ).run(store.ensureConversation(agentB.session.id, 'novel_b'), 'user', 'user', '乙书绝密伏笔', '{}', new Date().toISOString())
+      sumB = store.createSummaryNode({
+        sessionId: agentB.session.id,
+        content: '乙书摘要机密',
+        shadowedSeqs: [1],
+        childSummaryIds: [],
+      })
+    } finally {
+      lease.release()
+    }
+
+    const rAll = await execTool(ctx, agentA, 'lcm_grep', { pattern: '绝密', all_conversations: true })
+    expect(rAll.isError).toBe(true)
+    const rCrossGrep = await execTool(ctx, agentA, 'lcm_grep', { pattern: '绝密', novel_id: 'novel_b' })
+    expect(rCrossGrep.isError).toBe(true)
+    const rCrossDesc = await execTool(ctx, agentA, 'lcm_describe', { summary_id: sumB })
+    expect(rCrossDesc.isError).toBe(true)
+    const rCrossExpand = await execTool(ctx, agentA, 'lcm_expand', { summary_ids: [sumB] })
+    expect(rCrossExpand.isError).toBe(true)
+    const rCrossLedger = await execTool(ctx, agentA, 'ledger_query', { novel_id: 'novel_b' })
+    expect(rCrossLedger.isError).toBe(true)
+    const rCrossBind = await execTool(ctx, agentA, 'ledger_bind_novel', { novel_id: 'novel_b' })
+    expect(rCrossBind.isError).toBe(true)
+  })
 })

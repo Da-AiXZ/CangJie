@@ -25,6 +25,7 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import org.json.JSONObject
 
 class MainActivity : FlutterActivity() {
     companion object {
@@ -111,7 +112,18 @@ class MainActivity : FlutterActivity() {
                     val dir = File(filesDir, "cangjie-data/workspaces/$safeDirName")
                     val ok = runCatching {
                         dir.mkdirs()
-                        dir.isDirectory
+                        if (dir.isDirectory) {
+                            val marker = File(dir, ".cangjie-novel.json")
+                            val tmp = File(dir, ".cangjie-novel.json.tmp")
+                            tmp.writeText(JSONObject().put("novelId", rawNovelId).toString(), Charsets.UTF_8)
+                            if (!tmp.renameTo(marker)) {
+                                marker.writeText(JSONObject().put("novelId", rawNovelId).toString(), Charsets.UTF_8)
+                                tmp.delete()
+                            }
+                            true
+                        } else {
+                            false
+                        }
                     }.getOrDefault(false)
                     result.success(ok)
                 }
