@@ -497,6 +497,7 @@ def persist_bundle_triples_and_foreshadows(
                 o = str(actual_item.get("object", "")).strip()
                 if not (s and p and o):
                     continue
+                explicit_type = str(actual_item.get("entity_type") or "").strip()
                 row = {
                     "id": _stable_artifact_id("triple", novel_id, chapter_number, s, p, o, "autopilot_extract"),
                     "subject": s,
@@ -505,7 +506,7 @@ def persist_bundle_triples_and_foreshadows(
                     "chapter_number": chapter_number,
                     "source_type": "autopilot_extract",
                     "confidence": confidence,  # V9: pending=0.5, confirmed=0.7
-                    "entity_type": "character",
+                    "entity_type": explicit_type or "concept",
                     "note": "",
                 }
                 try:

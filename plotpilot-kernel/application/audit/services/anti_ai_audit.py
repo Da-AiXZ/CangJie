@@ -54,8 +54,10 @@ class AntiAIAuditor:
         scanner = ClicheScanner(use_enhanced=True)
         hits = scanner.scan_cliches(content)
         rep_hits = self._detect_repetitions(content)
-        if rep_hits:
-            hits = sorted(hits + rep_hits, key=lambda h: h.start)
+        rhythm_hits = self._detect_choppy_paragraphs(content)
+        extra_hits = rep_hits + rhythm_hits
+        if extra_hits:
+            hits = sorted(hits + extra_hits, key=lambda h: h.start)
         metrics = self._calculate_metrics(chapter_id, hits, content)
         recommendations = self._generate_recommendations(metrics, hits)
         improvement_suggestions = self._generate_improvement_suggestions(hits)
@@ -126,6 +128,37 @@ class AntiAIAuditor:
                 seen_sentences[norm] = m.start()
 
         return rep_hits
+
+    @staticmethod
+    def _detect_choppy_paragraphs(content: str) -> List[ClicheHit]:
+        """检测大量“单句成段/断句体”刷屏（排除纯对话行），提示合并叙述段落以改善阅读节奏。"""
+        if not content:
+            return []
+        narrative_paras: List[tuple[int, str]] = []
+        offset = 0
+        for raw_line in content.splitlines(keepends=True):
+            line = raw_line.strip()
+            if line and not (line.startswith(("“", "\"")) and line.endswith(("”", "\""))):
+                narrative_paras.append((offset, line))
+            offset += len(raw_line)
+        if len(narrative_paras) < 15:
+            return []
+        short_paras = sum(1 for _, p in narrative_paras if len(p) <= 35)
+        ratio = short_paras / len(narrative_paras)
+        if ratio < 0.68:
+            return []
+        first_pos, first_txt = narrative_paras[0]
+        return [
+            ClicheHit(
+                pattern=f"断句体偏高({int(round(ratio * 100))}%)",
+                text=first_txt[:30],
+                start=first_pos,
+                end=first_pos + min(len(first_txt), 30),
+                severity="info",
+                category="节奏",
+                replacement_hint="叙述段过碎（大量单句成段），建议将连贯动作与描写合并为 2~4 句自然段，留给关键转折/对白做短段强调",
+            )
+        ]
 
     def _calculate_metrics(self, chapter_id: str, hits: List[ClicheHit], content: str) -> AntiAIMetrics:
         """计算 Anti-AI 指标。"""

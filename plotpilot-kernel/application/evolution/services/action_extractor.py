@@ -76,10 +76,32 @@ class EvolutionActionExtractor:
         raw = f"{novel_id}:{chapter_number}:{kind}:{value}"
         return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
-    @staticmethod
-    def _infer_location(text: str) -> str:
-        match = re.search(r"(在|于|回到|来到)([^，。！？\n]{2,18})(?:里|中|前|后|外|内|。|，)", text)
-        return match.group(2).strip() if match else ""
+    _NON_LOCATION_TOKENS = (
+        "掌心", "手心", "手里", "手中", "指尖", "指缝", "袖口", "袖里", "怀里",
+        "心头", "心里", "眼里", "眼中", "眉间", "面上", "脸上", "嘴角", "胸口",
+        "纸上", "册角", "书页", "页角", "桌上", "案上", "半空", "不动", "原处",
+        "原地", "身上", "脚下", "耳边", "耳畔", "喉间", "喉头", "脑海",
+    )
+    _LOCATION_SUFFIX_RE = re.compile(r"(库|铺|阁|堂|殿|楼|院|厅|房|室|巷|街|市|桥|门|塔|宫|谷|山|峰|林|河|湖|城|府|庄|寺|观|窟|营|寨|坞|港|站|馆|店|牢|狱|穴|坪|台|廊|岸|船)$")
+    _ACTION_BEFORE_ZAI = set("按拍压落搁卡贴塞藏放捏攥记写刻画摔扔抓握搭扶靠坐立停留")
+
+    @classmethod
+    def _infer_location(cls, text: str) -> str:
+        for match in re.finditer(r"(回到|来到|踏入|走进|步入|位于|处于|在|于)([^，。！？；\n]{2,18}?)(?:里|中|前|后|外|内|。|，|；)", text):
+            prep = match.group(1)
+            if prep == "在" and match.start() > 0 and text[match.start() - 1] in cls._ACTION_BEFORE_ZAI:
+                continue
+            cand = match.group(2).strip()
+            if not cand or len(cand) < 2:
+                continue
+            if any(tok in cand for tok in cls._NON_LOCATION_TOKENS):
+                continue
+            if re.search(r"^[他她它们我你这那]", cand):
+                continue
+            if not cls._LOCATION_SUFFIX_RE.search(cand):
+                continue
+            return cand
+        return ""
 
     @staticmethod
     def _infer_unresolved_actions(text: str) -> List[str]:

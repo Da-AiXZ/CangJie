@@ -285,7 +285,9 @@ void main() {
     c.contentRevision++;
     c.notifyListeners();
     await tester.pump(const Duration(milliseconds: 120));
-    expect(find.text('正在推演 '), findsOneWidget);
+    // No duplicate '正在推演 ' placeholder while a streaming thinking trace is already visible.
+    expect(find.text('正在推演 '), findsNothing);
+    expect(find.text('正在推演洪荒时间线节点'), findsWidgets);
 
     await c.cancelActiveTurn();
     await tester.pumpAndSettle();

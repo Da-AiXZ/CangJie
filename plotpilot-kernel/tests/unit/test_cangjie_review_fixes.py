@@ -744,3 +744,140 @@ def test_anti_ai_audit_repo_commits_insert_and_update(tmp_path):
     assert reader.execute("SELECT total_hits FROM anti_ai_audits WHERE novel_id='n1' AND chapter_number=1").fetchone()[0] == 5
     writer.close()
     reader.close()
+
+
+def test_query_service_calibrates_status_and_triples_from_db(tmp_path, monkeypatch):
+    from pathlib import Path
+    from application.engine.services import query_service as qs_mod
+    from application.engine.services.shared_state_repository import SharedStateRepository
+    from infrastructure.persistence.database import connection
+    from infrastructure.persistence.database.connection import get_database
+
+    db_file = str(tmp_path / "qs_cal.db")
+    schema_sql = (Path(__file__).resolve().parents[2] / "infrastructure/persistence/database/schema.sql").read_text(encoding="utf-8")
+    setup = sqlite3.connect(db_file)
+    setup.executescript(schema_sql)
+    setup.execute(
+        "INSERT INTO novels (id, title, slug, target_chapters, autopilot_status, current_stage) VALUES (?, ?, ?, ?, ?, ?)",
+        ("n_qs", "灰塔抄梦录", "huitachao", 12, "stopped", "writing"),
+    )
+    setup.execute(
+        "INSERT INTO chapters (id, novel_id, number, title, content, status) VALUES (?, ?, ?, ?, ?, ?)",
+        ("c1", "n_qs", 1, "Ch1", "甲" * 100, "completed"),
+    )
+    setup.execute(
+        "INSERT INTO chapters (id, novel_id, number, title, content, status) VALUES (?, ?, ?, ?, ?, ?)",
+        ("c2", "n_qs", 2, "Ch2", "乙" * 200, "completed"),
+    )
+    setup.execute(
+        "INSERT INTO triples (id, novel_id, subject, predicate, object, chapter_number, entity_type, confidence, source_type) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("t1", "n_qs", "顾砚", "敌对", "陆承渊", 1, "character", 0.8, "manual"),
+    )
+    setup.commit()
+    setup.close()
+
+    monkeypatch.setattr("application.paths.get_db_path", lambda: db_file)
+    monkeypatch.setattr(connection, "_db_instance", None)
+    _ = get_database(db_file)
+
+    class _FakeShared:
+        def get_novel_state(self, _nid):
+            return None
+
+        def get_raw_state(self, _nid):
+            return {
+                "novel_id": "n_qs",
+                "title": "",
+                "autopilot_status": "stopped",
+                "current_stage": "writing",
+                "target_chapters": 12,
+                "target_words_per_chapter": 2200,
+                "_cached_completed_chapters": 0,
+                "_cached_total_words": 0,
+            }
+
+        def get_chapters(self, _nid):
+            return []
+
+        def get_triples(self, _nid):
+            return []
+
+        def is_daemon_alive(self):
+            return True
+
+        def get_daemon_heartbeat(self):
+            return 1.0
+
+    svc = qs_mod.QueryService(shared_state=_FakeShared())
+    st = svc.get_novel_status("n_qs")
+    assert st is not None
+    assert st.title == "灰塔抄梦录"
+    assert st.completed_chapters == 2
+    assert st.total_words == 300
+    assert st.current_chapter_number == 2
+
+    triples = svc.get_triples("n_qs")
+    assert len(triples) == 1
+    assert triples[0]["subject"] == "顾砚"
+    assert triples[0]["object"] == "陆承渊"
+    assert triples[0]["predicate"] == "敌对"
+
+
+def test_action_extractor_rejects_body_parts_and_action_phrases():
+    from application.evolution.services.action_extractor import EvolutionActionExtractor
+
+    assert EvolutionActionExtractor._infer_location("他按在册角不动，灯火微晃。") == ""
+    assert EvolutionActionExtractor._infer_location("他把灯牌拍在顾砚掌心里。") == ""
+    assert EvolutionActionExtractor._infer_location("印泥浮在纸面上，没有咬痕。") == ""
+    assert EvolutionActionExtractor._infer_location("物证在灯下换了个位置。") == ""
+    assert EvolutionActionExtractor._infer_location("他回到灰塔第七层抄梦库中，合上门。") == "灰塔第七层抄梦库"
+
+
+def test_cast_service_and_triple_sync_filter_non_person_entities(tmp_path):
+    from application.world.services.cast_service import CastService
+    from application.world.services.chapter_narrative_sync import persist_bundle_triples_and_foreshadows
+
+    saved = []
+
+    class _FakeKr:
+        def save_triple(self, novel_id, row):
+            saved.append((novel_id, row))
+
+    class _FakeTripleRepo:
+        _kr = _FakeKr()
+
+    persist_bundle_triples_and_foreshadows(
+        "n1",
+        1,
+        {
+            "relation_triples": [
+                {"data": {"subject": "顾砚", "predicate": "持有", "object": "印缝中挑出的陈年灯芯灰"}},
+            ]
+        },
+        _FakeTripleRepo(),
+        None,
+    )
+    assert len(saved) == 1
+    assert saved[0][1]["entity_type"] != "character"
+
+    svc = CastService(storage_root=tmp_path)
+    chars = svc._extract_characters_from_facts(
+        [
+            {"subject": "顾砚", "predicate": "认识", "object": "陆承渊", "entity_type": "character"},
+            {"subject": "禁名（不得书写、只记已销）", "predicate": "是", "object": "规则", "entity_type": "character"},
+            {"subject": "签有“中平甲七子九零三”旧印的那页梦录", "predicate": "藏于", "object": "印缝中挑出的陈年灯芯灰", "entity_type": "character"},
+        ]
+    )
+    names = [c.name for c in chars]
+    assert "顾砚" in names and "陆承渊" in names
+    assert all("禁名" not in n and "灯芯灰" not in n and "梦录" not in n for n in names)
+
+
+def test_anti_ai_auditor_flags_choppy_single_sentence_paragraphs():
+    from application.audit.services.anti_ai_audit import AntiAIAuditor
+
+    short_lines = [f"顾砚停步看了看第{i}页纸上的印痕。" for i in range(18)]
+    short_lines.append("顾砚翻过封面，灯焰微微一晃，青矾气息混在潮湿的松烟墨里慢慢散开，照亮了案角那枚干裂的旧印。")
+    report = AntiAIAuditor().scan_chapter("ch_choppy", "\n".join(short_lines))
+    assert any(h.category == "节奏" and "断句体" in h.pattern for h in report.hits)

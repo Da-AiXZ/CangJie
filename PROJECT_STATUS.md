@@ -37,52 +37,36 @@
 - 修复 `autopilot_planning.py` 与 `variable_projection.py` 对 `worldbuilding` / `locations` / `characters` 变量的绑定与解包。
 - 修复 `macro_planning_delegate.py`、`autopilot_routes.py` 与 `autopilot_recovery_policy.py` 中 `target_chapters` 同步、已有卷/幕/章蓝图恢复、及已完成小说扩写目标章数后的恢复路径；在 `audit_delegate.py` 强制执行 `max_auto_chapters` 单批停机而不覆盖整书目标章数。
 - 修复 `context_brief.py` 与 `context_budget_allocator.py`，将用户锁定的核心铁律（`special_requirements`）稳定注入章节生成上下文。
-- Android 侧 `ProotRuntimeService.kt` 当前版本号已升至 **`0.3.16-arm64-tawc1`**（覆盖旧版 `0.3.13-arm64-tawc1` 以触发重新解压更新后的 `cangjie-backends.cjbin`，不影响 `hostDataDir/cangjie-data` 用户数据），使用 `tawcroot` / PRoot 同时托管 PlotPilot (`:8005`) 与 DSH (`:3080`)。
+- Android 侧 `ProotRuntimeService.kt` 当前版本号已升至 **`0.3.19-arm64-tawc1`**（使用 `tawcroot` / PRoot 同时托管 PlotPilot `:8005` 与 DSH `:3080`，覆盖升级保留用户数据）。
 
-### 1.4 2026-12-19 全仓代码审查、真机对标与 `0.3.16` 终验修复摘要
-- **历史存档**：本地基线 `09d96319` -> `0.3.13` 存档 `485adb22` -> 本轮 `0.3.14–0.3.16` 全链路真 LLM 与 UI 走查修复。
-- **`0.3.14–0.3.16` 新抓并根治的 8 项真实缺陷**：
-  1. **`sqlite_bible_repository.py` + `plotpilot_client.dart` 跨书主键冲突（致命）**：两本书同时使用 `char_1`/`loc_1`/`ws_1`/`tl_1`/`st_1` 时 `PUT /bible` 报 `UNIQUE constraint failed: bible_style_notes.id`（且 `INSERT OR REPLACE` 会跨书覆写人物/地点）；现已加 `_resolve_scoped_id` 跨书隔离与客户端 `novelId` 前缀作用域。
-  2. **`chapter_bridge_service.py` 异步删书晚写孤儿**：`_save_bridge` 落盘前校验 `novels` 表仍存在 `novel_id`，经真机删书压测（L1 `PUT` 后 0.3s 删书）确认 14 张辅助表 **0 孤儿**。
-  3. **`sqlite_anti_ai_audit_repository.py` 漏写 `commit()`**：`upsert` 更新与插入后均补 `self.db.commit()`，并新增独立连接可见性单测。
-  4. **`home_shell.dart` `PopScope` 位于 `AnimatedBuilder` 外导致抽屉/弹窗打开时返回键直接退 App**：移入 `AnimatedBuilder` 后真机实测右侧栏按返回键仅收起抽屉、停留在 App 内。
-  5. **`live_cangjie_gateway.dart` 知识图谱三元组空头空尾 `(, 从属听命于, )`**：补齐 `subject_id`/`object_id`/`subject_name`/`object_name` 回退，35 条三元组全部恢复显示真实实体。
-  6. **`live_cangjie_gateway.dart` 设定与人物页混入非人物与 `char_2`**：改为优先取 Story Bible 干净人物名单并过滤原始 ID，右侧栏现干净显示 `4 人`。
-  7. **`cangjie_controller.dart` `_syncNovelsFromPlotPilot()` 清理探针残留**：忽略并自动清理 `__cangjie_*` 与远端已删空对话 `p_*` 书目；同时已长按删除两本残留《我的武器都是规则系》旧测试书，左侧栏现为干净 **`小说 3`**。
-  8. **UI 细节**：`chat_area.dart` 将历史空思考占位 `'开始推演…'` 统一显示为 `'已完成思考'`；`immersive_reader_page.dart` 空 `goal` 时回退显示 `constraint`（隐藏空 `'目标：'`）；`pipeline_snapshots_page.dart` 修复 `'PlotPilot 缓存'` 截断并格式化快照本地时间。
+### 1.4 2026-12-20 真书实写（《灰塔抄梦录》）、延迟优化与包体瘦身（`0.3.16` → `0.3.19`）
+- **真书实写**：在 Release 包上用真实 `deepseek-flash` 连写 2 批（`batch_chapters=2` × 2），产出 4 章 / `7,204` 字并逐字审校。
+- **修复的核心缺陷**：
+  1. `query_service.py`：共享内存缺 `title`、章节计数落后（`completed_chapters < current_auto_chapters`）或 `current_chapter_number` 为空时自动回落 SQLite 校准；`get_triples()` 共享内存为空时补齐 SQLite，并对缓存三元组补全 `subject`/`object` 字段（`灰塔抄梦录` 状态从 `"" / 0 / 0` 恢复为 `4 章 / 7,204 字 / 33.3%`，三元组从 `0` 恢复为 `46` 条）。
+  2. `chapter_narrative_sync.py` + `cast_service.py`：停止将抽取三元组硬编码为 `entity_type="character"`，并在 `cast` 构图时过滤带括号/引号/长描述/物件后缀的非人名噪声。
+  3. `action_extractor.py`：`_infer_location()` 仅接受真实地点后缀并排除动作+`在`与身体部位/器物词，杜绝 `册角不动`/`顾砚掌心里`/`纸面`/`灯下换了个位置`。
+  4. `anti_ai_audit.py`：新增 `_detect_choppy_paragraphs()`，提示叙述段 `<=35` 字占比 `>=68%` 的“断句体”刷屏（实测精准命中 Ch1 `71%`、Ch2 `72%`、Ch3 `100%`、Ch4 `92%`）。
+  5. **思考延迟与 UI 优化（对标 `ccch1mneyyy/dsh-go`）**：`live_cangjie_gateway.dart` 已连接时跳过 MethodChannel `getStatus()`、合并并发 `selectModel`、移除阻塞发包的 `snapshotReady.timeout(500ms)`、增加 `[CJ_LAT]` 毫秒埋点；`cangjie_controller.dart` 首个非空思考块立即 flush 并移除死代码 `LocalMockGateway`；`chat_area.dart` 修复双 `思考` 行与正文流式期间末尾 `正在推演 •••`、`开始推演…` 左对齐、尾部截断 420 字符提速。
+  6. **历史冗余清理与 `.cjbin` 瘦身**：`git rm` 跟踪冗余（`aitext.lock`, `.mignore`, `design-qa*`, `audit/` 21 文件, 4 个损坏旧脚本），删本地 `tools/`（14.69 MB）、`logs/plotpilot.log`、`__pycache__` 及 `500` 个 `.tsbuildinfo`（`42.41 MB`）；`pack_backends.py` 新增 `PLOTPILOT_SKIP_ROOT_DIRS`（仅排除根目录，保留 `application/audit/` 与 `scripts/start_daemon.py`），`cangjie-backends.cjbin` 从 `78.99 MB` 降至 **`51.11 MB`**，Release APK 降至 **`186.14 MB`**。
 
 ---
 
 ## 2. 最近一次本地自动化测试与构建结果
 
 - **Flutter 静态检查**（`flutter analyze --no-pub`）：`No issues found!`
-- **Flutter 测试**（`flutter test --no-pub`）：**`27` 项全部通过**（新增特殊 `novelId` URL 编码、`batch_chapters`、新建蓝图失败回滚、`markChar` 跳过 `[待定]` 标签用例）。
-- **`dsh-cangjie` 构建与 Vitest**：
-  - `tsc -p packages/cangjie/cangjie-plotpilot/tsconfig.json` 与 `tsdown --config-loader native --env.DSH_BUILD_FACE host --filter "@deepseek-ai/dsh-cangjie-plotpilot"`：退出码 `0`，确认 `batch_chapters` 已打入 `lib/index.js` 并同步至 `dsh-deploy`。
-  - `vitest run packages/cangjie`：**`3` 个测试文件 `14` 项全部通过**。
-- **`plotpilot-kernel` Pytest**（使用 `F:\toolchain\plotpilot-venv\Scripts\python.exe`）：
-  - 定向回归（`test_cangjie_review_fixes.py`）：**`24 passed`**（新增晚写桥段守卫、跨书 Bible 主键冲突隔离、`anti_ai_audits` `commit()` 可见性单测）。
-  - 全量 `tests/unit`：**`1557 passed, 14 failed, 7 skipped`**（其中 13 项为基线既有上游失败，另 1 项 `test_dag_routes_cache.py` 为同微秒 `created_at` 相等导致的偶发断言；无新增回归）。
-- **运行时脚本与打包**：
-  - `pack_backends.py`：退出码 `0`，生成 `app/android/app/src/main/assets/runtime/cangjie-backends.cjbin`（**`78.99 MB`**，已校验 8 项更新内容与 `cordis-plugin-group` 均在包内）。
-- **Android Debug APK 构建**（`flutter build apk --debug --no-pub`）：退出码 `0`（39.3s），已覆盖安装至 `d90f55ad`。
+- **Flutter 测试**（`flutter test --no-pub`）：**`27` 项全部通过**（`widget_test.dart` 已更新为断言流式思考期间无重复 `'正在推演 '` 占位行）。
+- **`dsh-cangjie` 构建与 Vitest**：`vitest run packages/cangjie`（`0.3.16` 验证）`3` 文件 `14` 项通过；本轮未改 `dsh-cangjie` 源码，清理 `500` 个 `.tsbuildinfo`（`42.41 MB`）。
+- **`plotpilot-kernel` Pytest**（`F:\toolchain\plotpilot-venv\Scripts\python.exe`）：`test_cangjie_review_fixes.py` **`28 passed`**（新增状态/三元组 DB 校准、地点后缀白名单、非人名过滤、`断句体` 检测单测）。
+- **运行时打包**：`cangjie-backends.cjbin` **`51.11 MB`**（`plotpilot_files=1133, dsh_files=20758, helper_files=1`，已断言含 `application/audit` 与 `start_daemon.py` 且零桌面冗余）。
+- **Android Release APK 构建**：**`186.14 MB`**（调试密钥回退签名；`400.68 MB` Debug → `214.02 MB` `0.3.16` Release → `186.14 MB` `0.3.19` 精简 Release），已覆盖安装至 `d90f55ad`。
 
 ---
 
 ## 3. 真机验证现况（设备 `d90f55ad` / Xiaomi `22127RK46C` Android 15，已连接）
 
-- **已安装版本**：`com.cangjie.novel.cangjie_app`（tawcroot **`RUNTIME_VERSION = 0.3.16-arm64-tawc1`**，`PP=200` / `DSH=401`）。
-- **真 LLM 双章端到端验收（`0.3.15` 实跑隔离新书 `__cangjie_llm_e2e__`）**：
-  - 故意传入跨书冲突主键（`char_1`/`char_2`/`loc_1`/`ws_1`/`st_1`）-> `PUT /bible` 返回 **HTTP 200**，零 `UNIQUE constraint failed`。
-  - 第 1 次 `POST /start {"batch_chapters": 1}` -> `max_auto_chapters=1`，写完第 1 章（1883 字，Anti-AI `26.6 / 中等`，`reps=[]`，`same_ch_consumed=0`）后自动停机（`target_chapters=20` 不变），自动产出 `chapter_evolution_snapshots=1`、`chapter_entity_mentions=1`、`chapter_bridges=1`、`chapter_guardrail_snapshots=1`。
-  - 第 2 次 `POST /start {"batch_chapters": 1}` -> `max_auto_chapters=2`（增量语义实证），写完第 2 章（1427 字，平均段长 `20.3` 字，平均句长 `16.8` 字，Anti-AI **`7.0 / 纯净`**，`reps=[]`）后自动停机，演进快照升至 **`2`**、实体提及升至 **`3`**；上一轮 `0.3.14` 亦实证 Ch1 埋伏笔在 Ch2 跨章成功回收（`resolved_chapter=2`）。
-  - L3 `POST /evolution/replay-from/1` -> **`stale_count=2`**（Autopilot 自动写书已可走 L3 重演！）；L2 `PATCH /hint` HTTP `200`。
-  - L1 `PUT` 后 0.3s 立即删书 -> 14 张辅助表 **0 孤儿**（`orphans=[]`），并已删除 2 本 0 字旧《我的武器都是规则系》测试书，保留 3 本书（天下、天债契录、洪荒）。
-- **全页面 UI 交互走查与真实 DSH 对话（`0.3.16` 聚焦校验自动化）**：
-  - 左侧栏显示干净 **`小说 3`**（`天` 头像修复生效，长按删书实测成功）。
-  - 右侧栏按返回键仅收起抽屉、停留在 App 内（`PopScope` 修复生效）。
-  - 设定与人物（干净 `4 人`）、剧情蓝图 DAG、伏笔账与知识图谱（`已回收`/`拟第 X 章收` + 真实三元组 `(陶十三, 债权登记人, 柳氏)` 等）、流水线与快照（`PlotPilot 缓存` 无截断 + 本地时间 `2026-12-13 02:18`）、沉浸式阅读器（无空 `'目标：'` + 导出 Markdown 菜单）、立项蓝图总览全部目视通过。
-  - App 内实发真实 DSH 对话 `Please_reply_OK_only` -> 6 秒返回 **`OK`**，无卡死光标与 `'开始推演…'`。
+- **已安装版本**：`com.cangjie.novel.cangjie_app` Release APK（`RUNTIME_VERSION = 0.3.19-arm64-tawc1`，冷启动 `466 ms`，升级解压启动 `16s`，`PP=200` / `DSH=401`）。
+- **真书实写《灰塔抄梦录》**：完成 4 章 / `7,204` 字实写与逐字审校，验证 `status`（`4 章 / 7,204 字 / 33.3%`）、`triples`（`46` 条完整实体名）、`cast` 过滤及 `断句体` 检测全部生效；实测临时书已删除（保留用户 5 本书）。
+- **`[CJ_LAT]` 思考延迟实测**：客户端发前 `connected=0ms / session=0ms / model=0ms / prompt_sent=16–30ms`；首条冷新对话 `3,067ms -> 1,956ms`；同会话追问 `732ms -> 378ms/471ms`（正文 `672ms`）；预热后新对话 `2,304ms -> 491ms/791ms`（正文 `1,076ms`）。
 
 ---
 
@@ -96,13 +80,12 @@
    - 位置：`app/lib/services/cangjie_controller.dart`（`openRightDrawer()` 与 `_pollRuntimeTick()`）。
    - 修复：`openRightDrawer()` 打开时立即触发 `_refreshPlotPilotState()` 并在运行态挂载 SSE；已通过 Widget 回归测试覆盖。
 
-3. **旧测试书 `p_1797092498892_1`（《我的武器都是规则系》）残留历史脏结构**
-   - 现象：该书在幂等结构与恢复策略修复前提交过，目前真机上处于 `stage=planning` / `current_stage=macro_planning`、`target_chapters=3`、`chapters` 含 3 个空草稿（`摘巾`/`三问`/`买家`），`structure` 中存在两条重复的 `第1卷 · 后厨里的规则` `volume` 节点且缺失 `act`/`chapter` 节点。若需续写该书，需在手机侧重建或修补其结构节点。
-
-4. **当前仅剩的非阻塞小项与可选后续增强**
-   - **三元组旧关系 ID 映射**：`p_1797098291500_1` 中少数早期 `manual` 关系三元组仍存原始 `char_1`/`char_2`/`char_3`/`char_4`（已在 `ui_0316f_triples.png` 实见），后续可在 `live_cangjie_gateway.dart` 建 `id -> name` 映射表顺手翻译为角色名。
-   - **多服务商真机密钥**：当前真机仅配置了 DeepSeek Key（OpenAI / Anthropic 未填 Key），如后续补充其他厂商密钥可再跑一轮真机切换验证。
-   - **结构性设计现状**：`voice_vault`/`voice_fingerprint` 按设计需作者人工改稿满 10 份样本后计算指纹；`beat_sheets` 为 legacy 路径表，当前 StoryPipeline 写入 `chapter_summaries.micro_beats`。
+3. **真书实写暴露的写作与内核增强点（已记录，供下一轮排期）**
+   - **成稿“断句体”与字数达标率**：实写 Ch1–Ch4 叙述短段占比 `71%–100%`，Ch3 仅 `1,139` 字（目标 `2,200` 字），需在写作 Prompt/审校环节加“合并叙述段”与低字数扩写门禁。
+   - **尊重作者预设章纲与时间线锁**：`act_planning` 会覆盖预置章节标题/微节拍并产生时间锚点漂移（`三年前` → `七年前`），应优先消费用户已写好的 `hint`/`micro_beats` 与 `timeline_notes`。
+   - **伏笔核销过早与对白人称穿帮**：章后分析需区分“再次提及”与“核心疑问已揭晓”；加强人物在场清单与对白视角校验（防止第 4 章出现面对主角说“他”）。
+   - **三元组旧关系 ID 映射 & 多服务商密钥**：`p_1797098291500_1` 早期 `manual` 三元组仍存 `char_1`–`char_4`；多服务商真机切换待用户配置 OpenAI/Anthropic Key 后验证。
+   - **可选二档冗余与正式签名**：`plotpilot-kernel/frontend/`（12.31 MB Vue 桌面端，已排除出 `.cjbin`）、`scripts/evaluation/`、`vendor/lossless-claw/` 视后续是否保留桌面端/离线评测再决定；正式分发前需配置 `app/android/key.properties`。
 
 ---
 

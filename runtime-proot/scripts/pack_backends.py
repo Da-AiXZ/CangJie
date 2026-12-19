@@ -24,6 +24,24 @@ PLOTPILOT_SKIP_DIRS = {
     "output",
 }
 
+# Only skip these at plotpilot-kernel/ root (never nested Python packages like application/audit!)
+PLOTPILOT_SKIP_ROOT_DIRS = {
+    ".github",
+    "tools",
+    "frontend",
+    "audit",
+    "docs",
+}
+
+PLOTPILOT_SKIP_SCRIPTS_SUBDIRS = {
+    "evaluation",
+    "prototypes",
+    "install",
+    "migrations",
+    "setup",
+    "utils",
+}
+
 DSH_PRUNE_PNPM_SUBSTRINGS = (
     "libreoffice-kit",
     "sherpa-onnx",
@@ -127,15 +145,24 @@ def _pack_plotpilot(tar: tarfile.TarFile, src_root: pathlib.Path) -> int:
     count = 0
     _add_dir(tar, "opt/plotpilot", 0o755)
     for dp, dn, fn in os.walk(src_root):
-        dn[:] = sorted([d for d in dn if d not in PLOTPILOT_SKIP_DIRS and not d.endswith(".egg-info")])
         rel_dir = pathlib.Path(dp).relative_to(src_root)
+        if rel_dir == pathlib.Path("."):
+            dn[:] = sorted([d for d in dn if d not in PLOTPILOT_SKIP_DIRS and d not in PLOTPILOT_SKIP_ROOT_DIRS and not d.endswith(".egg-info")])
+        elif rel_dir == pathlib.Path("scripts"):
+            dn[:] = sorted([d for d in dn if d not in PLOTPILOT_SKIP_DIRS and d not in PLOTPILOT_SKIP_SCRIPTS_SUBDIRS])
+        else:
+            dn[:] = sorted([d for d in dn if d not in PLOTPILOT_SKIP_DIRS and not d.endswith(".egg-info")])
         arc_dir = "opt/plotpilot" if rel_dir == pathlib.Path(".") else "opt/plotpilot/" + rel_dir.as_posix()
         if rel_dir != pathlib.Path("."):
             _add_dir(tar, arc_dir, 0o755)
-        for d in dn:
-            pass
         for f in sorted(fn):
             if f.endswith((".pyc", ".pyo")):
+                continue
+            if rel_dir == pathlib.Path(".") and (
+                f.startswith("design-qa") or f in ("aitext.lock", ".mignore")
+            ):
+                continue
+            if rel_dir == pathlib.Path("scripts") and f != "start_daemon.py":
                 continue
             fp = pathlib.Path(dp) / f
             if _is_reparse_or_link(fp):

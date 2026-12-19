@@ -49,6 +49,25 @@ RELATIONSHIP_PREDICATES = {
 }
 
 
+# 人物名称启发式过滤：避免把旧物/线索/长描述塞入 cast.characters
+_NON_PERSON_MARKERS = ("（", "）", "(", ")", "“", "”", "\"", "、", "，", "。", "：", ":", "；")
+_NON_PERSON_SUFFIXES = (
+    "灯芯灰", "残屑", "梦录", "旧印", "编号", "名册", "抄页", "残页", "页角",
+    "封套", "封泥", "铜牌", "纸灯牌", "案灯", "借据", "账本", "线索", "禁名", "序列",
+)
+
+
+def _looks_like_character_name(name: str) -> bool:
+    s = (name or "").strip()
+    if not s or len(s) > 10:
+        return False
+    if any(m in s for m in _NON_PERSON_MARKERS):
+        return False
+    if s.endswith(_NON_PERSON_SUFFIXES):
+        return False
+    return True
+
+
 def _knowledge_triple_to_fact_dict(t: Any) -> dict:
     """将领域 KnowledgeTriple 转为与 JSON facts 相同的 dict 形状。"""
     return {
@@ -196,7 +215,7 @@ class CastService:
             # SQLite Bible 人物关系三元组：entity_type=character，主客体为人名
             if fact.get("entity_type") == "character":
                 for nm, imp_key in ((subject, fact.get("importance")), (obj, None)):
-                    if not nm:
+                    if not nm or not _looks_like_character_name(nm):
                         continue
                     if nm not in character_map:
                         character_map[nm] = {
@@ -256,7 +275,7 @@ class CastService:
 
             if self._predicate_matches_relationship(predicate):
                 # subject 和 object 都应该是人物
-                if subject and subject not in character_map:
+                if subject and _looks_like_character_name(subject) and subject not in character_map:
                     character_map[subject] = {
                         "name": subject,
                         "role": "",
@@ -264,7 +283,7 @@ class CastService:
                         "note": "",
                         "aliases": []
                     }
-                if obj and obj not in character_map:
+                if obj and _looks_like_character_name(obj) and obj not in character_map:
                     character_map[obj] = {
                         "name": obj,
                         "role": "",

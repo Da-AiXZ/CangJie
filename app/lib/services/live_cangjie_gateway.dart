@@ -97,6 +97,7 @@ class LiveCangjieGateway {
   final Map<String, Future<String>> _creatingSessionByConv = {};
   final Map<String, int> _sessionEpochByConv = {};
   final Map<String, String> _selectedModelByConv = {};
+  final Map<String, Future<void>> _selectingModelByConv = {};
   final Map<String, _PersistentFollow> _followsBySession = {};
   final Set<String> _ensuredWorkspaces = {};
   bool _eventsSubscribed = false;
@@ -219,6 +220,13 @@ class LiveCangjieGateway {
   Future<String?> recognizeSpeech() => runtime.startSpeechRecognition();
 
   Future<bool> ensureDshConnected() async {
+    if (dsh.isConnected && _connectedDshToken != null) {
+      if (!_eventsSubscribed) {
+        _eventsSubscribed = true;
+        _eventsSub = dsh.muxMessages.listen(_handleMuxEvent);
+      }
+      return true;
+    }
     final st = await runtime.getStatus();
     final token = st.dshToken;
     final hasLiveToken = st.dshReady && token != null && token.isNotEmpty;
@@ -1383,6 +1391,39 @@ class LiveCangjieGateway {
     }
   }
 
+  Future<void> _ensureModelSelected({
+    required String convId,
+    required String sessionId,
+    required String provider,
+    required String model,
+    required String thinkingIntensity,
+  }) async {
+    final selKey = '$provider::$model::$thinkingIntensity';
+    if (_selectedModelByConv[convId] == selKey) return;
+    final inflight = _selectingModelByConv[convId];
+    if (inflight != null) {
+      await inflight;
+      if (_selectedModelByConv[convId] == selKey) return;
+    }
+    final task = () async {
+      await _selectModelSafely(
+        sessionId: sessionId,
+        provider: provider,
+        model: model,
+        thinkingIntensity: thinkingIntensity,
+      );
+      _selectedModelByConv[convId] = selKey;
+    }();
+    _selectingModelByConv[convId] = task;
+    try {
+      await task;
+    } finally {
+      if (identical(_selectingModelByConv[convId], task)) {
+        _selectingModelByConv.remove(convId);
+      }
+    }
+  }
+
   /// Pre-create and persistently follow the dsh session for the active conversation
   /// (matching Official DSH Web/Desktop) so preset composition & activation stay warm.
   Future<void> warmupSession({
@@ -1408,16 +1449,13 @@ class LiveCangjieGateway {
       final sessionId = await _getOrCreateSession(convId: convId, novelId: novelId);
       final target = resolveProviderAndModel(providers, selectedModel);
       if (target != null) {
-        final selKey = '${target.$1}::${target.$2}::$thinkingIntensity';
-        if (_selectedModelByConv[convId] != selKey) {
-          await _selectModelSafely(
-            sessionId: sessionId,
-            provider: target.$1,
-            model: target.$2,
-            thinkingIntensity: thinkingIntensity,
-          );
-          _selectedModelByConv[convId] = selKey;
-        }
+        await _ensureModelSelected(
+          convId: convId,
+          sessionId: sessionId,
+          provider: target.$1,
+          model: target.$2,
+          thinkingIntensity: thinkingIntensity,
+        );
       }
       _evictInactiveFollows(keepSessionId: sessionId);
       final follow = _ensurePersistentFollow(sessionId);
@@ -1443,6 +1481,14 @@ class LiveCangjieGateway {
     String? requestId,
     String mode = 'queue',
   }) async* {
+    final sw = Stopwatch()..start();
+    var loggedThinkStart = false;
+    var loggedThinkDelta = false;
+    var loggedTextDelta = false;
+    void markLat(String stage) {
+      debugPrint('[CJ_LAT] $stage=${sw.elapsedMilliseconds}ms');
+    }
+
     final hasUsableProvider = providers.any((p) => p.isConnected);
     if (!hasUsableProvider) {
       yield const DshTurnEvent(
@@ -1454,6 +1500,7 @@ class LiveCangjieGateway {
     }
 
     final connected = await ensureDshConnected();
+    markLat('connected');
     if (!connected) {
       final st = await runtime.getStatus();
       yield DshTurnEvent(
@@ -1486,6 +1533,7 @@ class LiveCangjieGateway {
     }
 
     var sessionId = await _getOrCreateSession(convId: convId, novelId: novelId);
+    markLat('session');
 
     final target = resolveProviderAndModel(providers, selectedModel);
     if (target == null) {
@@ -1497,36 +1545,26 @@ class LiveCangjieGateway {
       return;
     }
 
-    final selKey = '${target.$1}::${target.$2}::$thinkingIntensity';
-    if (_selectedModelByConv[convId] != selKey) {
-      try {
-        await _selectModelSafely(
+    try {
+      await _ensureModelSelected(
+        convId: convId,
+        sessionId: sessionId,
+        provider: target.$1,
+        model: target.$2,
+        thinkingIntensity: thinkingIntensity,
+      );
+    } on DshRpcException catch (e) {
+      if (e.code == 'session/not-found' || e.message.contains('session/not-found')) {
+        releaseConversationSession(convId);
+        sessionId = await _getOrCreateSession(convId: convId, novelId: novelId);
+        await _ensureModelSelected(
+          convId: convId,
           sessionId: sessionId,
           provider: target.$1,
           model: target.$2,
           thinkingIntensity: thinkingIntensity,
         );
-        _selectedModelByConv[convId] = selKey;
-      } on DshRpcException catch (e) {
-        if (e.code == 'session/not-found' || e.message.contains('session/not-found')) {
-          releaseConversationSession(convId);
-          sessionId = await _getOrCreateSession(convId: convId, novelId: novelId);
-          await _selectModelSafely(
-            sessionId: sessionId,
-            provider: target.$1,
-            model: target.$2,
-            thinkingIntensity: thinkingIntensity,
-          );
-          _selectedModelByConv[convId] = selKey;
-        } else {
-          yield DshTurnEvent(
-            kind: 'error',
-            text: '无法切换到模型 ${target.$1}/${target.$2}：$e',
-          );
-          yield const DshTurnEvent(kind: 'done');
-          return;
-        }
-      } catch (e) {
+      } else {
         yield DshTurnEvent(
           kind: 'error',
           text: '无法切换到模型 ${target.$1}/${target.$2}：$e',
@@ -1534,7 +1572,15 @@ class LiveCangjieGateway {
         yield const DshTurnEvent(kind: 'done');
         return;
       }
+    } catch (e) {
+      yield DshTurnEvent(
+        kind: 'error',
+        text: '无法切换到模型 ${target.$1}/${target.$2}：$e',
+      );
+      yield const DshTurnEvent(kind: 'done');
+      return;
     }
+    markLat('model');
 
     final reqId = (requestId != null && requestId.isNotEmpty)
         ? requestId
@@ -1738,14 +1784,10 @@ class LiveCangjieGateway {
       }
     }
 
+    // Register frame handler and open follow without blocking sendPrompt on the
+    // initial snapshot barrier (mirrors dsh-go's eager watch + direct prompt send).
     var follow = _ensurePersistentFollow(sessionId);
     follow.onFrame = handleFrame;
-    if (!follow.snapshotReady.isCompleted) {
-      await follow.snapshotReady.future.timeout(
-        const Duration(milliseconds: 500),
-        onTimeout: () {},
-      );
-    }
 
     try {
       try {
@@ -1755,6 +1797,7 @@ class LiveCangjieGateway {
           text: fullPrompt,
           mode: mode,
         );
+        markLat('prompt_sent');
       } on DshRpcException catch (e) {
         if (e.code == 'session/not-found' || e.message.contains('session/not-found')) {
           if (identical(follow.onFrame, handleFrame)) {
@@ -1762,33 +1805,38 @@ class LiveCangjieGateway {
           }
           releaseConversationSession(convId);
           sessionId = await _getOrCreateSession(convId: convId, novelId: novelId);
-          await _selectModelSafely(
+          await _ensureModelSelected(
+            convId: convId,
             sessionId: sessionId,
             provider: target.$1,
             model: target.$2,
             thinkingIntensity: thinkingIntensity,
           );
-          _selectedModelByConv[convId] = selKey;
           follow = _ensurePersistentFollow(sessionId);
           follow.onFrame = handleFrame;
-          if (!follow.snapshotReady.isCompleted) {
-            await follow.snapshotReady.future.timeout(
-              const Duration(milliseconds: 500),
-              onTimeout: () {},
-            );
-          }
           await dsh.sendPrompt(
             sessionId: sessionId,
             requestId: reqId,
             text: fullPrompt,
             mode: mode,
           );
+          markLat('prompt_sent_retry');
         } else {
           rethrow;
         }
       }
       try {
         await for (final ev in streamSubController.stream.timeout(const Duration(seconds: 180))) {
+          if (!loggedThinkStart && ev.kind == 'thinking_start') {
+            loggedThinkStart = true;
+            markLat('first_think_start');
+          } else if (!loggedThinkDelta && ev.kind == 'thinking' && (ev.text?.isNotEmpty ?? false)) {
+            loggedThinkDelta = true;
+            markLat('first_think_delta');
+          } else if (!loggedTextDelta && ev.kind == 'text' && (ev.text?.isNotEmpty ?? false)) {
+            loggedTextDelta = true;
+            markLat('first_text_delta');
+          }
           yield ev;
           if (ev.kind == 'done') break;
         }

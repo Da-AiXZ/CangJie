@@ -335,24 +335,48 @@ class QueryService:
             # 直接从原始数据构建响应
             return self._build_status_from_raw(novel_id, raw_data)
 
-        # 计算进度
-        total_words = 0  # 需要从章节累计
+        # 计算进度（若共享内存缺少标题或章节列表，回落 DB 校准，避免永久 0/0/空标题）
         chapters = self._shared.get_chapters(novel_id)
         completed_chapters = sum(1 for c in chapters if c.status == "completed")
+        manuscript_chapters = completed_chapters
         total_words = sum(c.word_count for c in chapters)
-
-        progress_pct = 0.0
-        if state.target_chapters > 0:
-            progress_pct = (completed_chapters / state.target_chapters) * 100
-
-        # 计算当前章节号
+        title = state.title or ""
         current_chapter_number = None
         if state.current_act and state.current_chapter_in_act:
             current_chapter_number = (state.current_act - 1) * 5 + state.current_chapter_in_act
 
+        if (
+            not title
+            or not chapters
+            or completed_chapters < state.current_auto_chapters
+            or (completed_chapters == 0 and total_words == 0)
+            or current_chapter_number is None
+        ):
+            cal = self._calibrate_status_from_db(novel_id)
+            if cal is not None:
+                if not title:
+                    title = cal["title"]
+                if (
+                    not chapters
+                    or completed_chapters < state.current_auto_chapters
+                    or (completed_chapters == 0 and total_words == 0)
+                ):
+                    completed_chapters = cal["completed_chapters"]
+                    manuscript_chapters = cal["manuscript_chapters"]
+                    total_words = cal["total_words"]
+                if current_chapter_number is None and cal["current_chapter_number"] is not None:
+                    current_chapter_number = cal["current_chapter_number"]
+
+        progress_pct = 0.0
+        if state.target_chapters > 0:
+            progress_pct = (completed_chapters / state.target_chapters) * 100
+        manuscript_pct = 0.0
+        if state.target_chapters > 0:
+            manuscript_pct = (manuscript_chapters / state.target_chapters) * 100
+
         return NovelStatusResponse(
             novel_id=state.novel_id,
-            title=state.title,
+            title=title,
             autopilot_status=state.autopilot_status,
             current_stage=state.current_stage,
             current_act=state.current_act,
@@ -368,8 +392,8 @@ class QueryService:
             total_words=total_words,
             completed_chapters=completed_chapters,
             progress_pct=round(progress_pct, 1),
-            manuscript_chapters=completed_chapters,
-            progress_pct_manuscript=round(progress_pct, 1),
+            manuscript_chapters=manuscript_chapters,
+            progress_pct_manuscript=round(manuscript_pct, 1),
             current_chapter_number=current_chapter_number,
             needs_review=stage_needs_human_review(state.current_stage),
             auto_approve_mode=state.auto_approve_mode,
@@ -380,25 +404,87 @@ class QueryService:
             _from_shared_memory=True,
         )
 
+    def _calibrate_status_from_db(self, novel_id: str) -> Optional[Dict[str, Any]]:
+        """轻量校准 title 与章节聚合计数，修复共享内存未同步章节列表时的 0/0/空标题。"""
+        try:
+            from application.paths import get_db_path
+            from infrastructure.persistence.database.connection import get_database
+
+            db = get_database(get_db_path())
+            novel_row = db.fetch_one(
+                "SELECT title FROM novels WHERE id = ?",
+                (novel_id,),
+            )
+            if not novel_row:
+                return None
+            agg_rows = db.fetch_all(
+                """SELECT status, COUNT(*) as cnt, SUM(LENGTH(COALESCE(content,''))) as total_wc
+                   FROM chapters WHERE novel_id = ? GROUP BY status""",
+                (novel_id,),
+            )
+            completed_chapters = 0
+            manuscript_chapters = 0
+            total_words = 0
+            for r in agg_rows:
+                s = r["status"] or ""
+                cnt = int(r["cnt"] or 0)
+                wc = int(r["total_wc"] or 0)
+                total_words += wc
+                if s == "completed":
+                    completed_chapters += cnt
+                    manuscript_chapters += cnt
+                elif s == "draft" and wc > 0:
+                    manuscript_chapters += cnt
+            max_row = db.fetch_one(
+                "SELECT MAX(number) as max_num FROM chapters WHERE novel_id = ? AND status = 'completed'",
+                (novel_id,),
+            )
+            current_chapter_number = int(max_row["max_num"]) if (max_row and max_row["max_num"]) else None
+            return {
+                "title": novel_row["title"] or "",
+                "completed_chapters": completed_chapters,
+                "manuscript_chapters": manuscript_chapters,
+                "total_words": total_words,
+                "current_chapter_number": current_chapter_number,
+            }
+        except Exception as e:
+            logger.debug("状态 DB 校准跳过 novel=%s: %s", novel_id, e)
+            return None
+
     def _build_status_from_raw(self, novel_id: str, raw_data: Dict[str, Any]) -> NovelStatusResponse:
         """从原始数据构建状态响应（兼容旧格式）"""
-        # 获取章节信息
+        # 获取章节信息（若共享内存全 0 或缺标题，回落 DB 聚合校准）
         chapters = self._shared.get_chapters(novel_id)
         completed_chapters = raw_data.get("_cached_completed_chapters", 0) or sum(1 for c in chapters if c.status == "completed")
+        manuscript_chapters = completed_chapters
         total_words = raw_data.get("_cached_total_words", 0) or sum(c.word_count for c in chapters)
-
-        target_chapters = raw_data.get("target_chapters", 0)
-        progress_pct = (completed_chapters / target_chapters * 100) if target_chapters > 0 else 0
-
+        title = raw_data.get("title", "") or ""
         current_act = raw_data.get("current_act")
         current_chapter_in_act = raw_data.get("current_chapter_in_act")
         current_chapter_number = raw_data.get("_cached_current_chapter_number")
+
+        if not title or (completed_chapters == 0 and total_words == 0):
+            cal = self._calibrate_status_from_db(novel_id)
+            if cal is not None:
+                if not title:
+                    title = cal["title"]
+                if completed_chapters == 0 and total_words == 0:
+                    completed_chapters = cal["completed_chapters"]
+                    manuscript_chapters = cal["manuscript_chapters"]
+                    total_words = cal["total_words"]
+                    if current_chapter_number is None and cal["current_chapter_number"] is not None:
+                        current_chapter_number = cal["current_chapter_number"]
+
+        target_chapters = raw_data.get("target_chapters", 0)
+        progress_pct = (completed_chapters / target_chapters * 100) if target_chapters > 0 else 0
+        manuscript_pct = (manuscript_chapters / target_chapters * 100) if target_chapters > 0 else 0
+
         if current_chapter_number is None and current_act and current_chapter_in_act:
             current_chapter_number = (current_act - 1) * 5 + current_chapter_in_act
 
         return NovelStatusResponse(
             novel_id=novel_id,
-            title=raw_data.get("title", ""),
+            title=title,
             autopilot_status=raw_data.get("autopilot_status", "stopped"),
             current_stage=raw_data.get("current_stage", "writing"),
             current_act=current_act,
@@ -414,8 +500,8 @@ class QueryService:
             total_words=total_words,
             completed_chapters=completed_chapters,
             progress_pct=round(progress_pct, 1),
-            manuscript_chapters=completed_chapters,
-            progress_pct_manuscript=round(progress_pct, 1),
+            manuscript_chapters=manuscript_chapters,
+            progress_pct_manuscript=round(manuscript_pct, 1),
             current_chapter_number=current_chapter_number,
             needs_review=stage_needs_human_review(raw_data.get("current_stage", "writing")),
             auto_approve_mode=raw_data.get("auto_approve_mode", False),
@@ -706,12 +792,51 @@ class QueryService:
     # ==================== 三元组（知识图谱） ====================
 
     def get_triples(self, novel_id: str) -> List[Dict[str, Any]]:
-        """获取三元组列表"""
-        return self._shared.get_triples(novel_id)
+        """获取三元组列表（共享内存为空时自动从 SQLite 补齐，避免章后写入不可见）。"""
+        cached = self._shared.get_triples(novel_id)
+        if cached:
+            out_cached: List[Dict[str, Any]] = []
+            for item in cached:
+                if isinstance(item, dict) and (item.get("subject") is None or item.get("object") is None):
+                    d = dict(item)
+                    attrs = d.get("attributes") or {}
+                    if d.get("subject") is None:
+                        d["subject"] = str(attrs.get("subject_label") or d.get("subject_id") or "").strip()
+                    if d.get("object") is None:
+                        d["object"] = str(attrs.get("object_label") or d.get("object_id") or "").strip()
+                    out_cached.append(d)
+                else:
+                    out_cached.append(item)
+            return out_cached
+        try:
+            from application.paths import get_db_path
+            from infrastructure.persistence.database.connection import get_database
+            from infrastructure.persistence.database.triple_repository import TripleRepository
+
+            repo = TripleRepository(get_database(get_db_path()))
+            rows = repo.get_by_novel_sync(novel_id)
+            if not rows:
+                return []
+            out: List[Dict[str, Any]] = []
+            for t in rows:
+                d = t.to_dict()
+                attrs = d.get("attributes") or {}
+                subj_label = str(attrs.get("subject_label") or d.get("subject_id") or "").strip()
+                obj_label = str(attrs.get("object_label") or d.get("object_id") or "").strip()
+                src_ch = str(d.get("source_chapter_id") or "")
+                ch_num = int(src_ch) if src_ch.isdigit() else 1
+                d.setdefault("subject", subj_label)
+                d.setdefault("object", obj_label)
+                d.setdefault("chapter_number", ch_num)
+                out.append(d)
+            return out
+        except Exception as e:
+            logger.debug("三元组 DB 补齐跳过 novel=%s: %s", novel_id, e)
+            return []
 
     def get_knowledge_graph(self, novel_id: str) -> Dict[str, Any]:
         """获取知识图谱统计"""
-        triples = self._shared.get_triples(novel_id)
+        triples = self.get_triples(novel_id)
         by_src: Dict[str, int] = {}
         for t in triples:
             src = t.get("source_type", "unknown")

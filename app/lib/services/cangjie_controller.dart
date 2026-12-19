@@ -17,22 +17,6 @@ bool _isAndroidHost() {
   }
 }
 
-/// Backend gateway contract allowing decoupled settings synchronization.
-abstract class CangjieBackendGateway {
-  Future<void> syncSettings({
-    required List<ProviderConfig> providers,
-    required RoleModelRouting routing,
-  });
-}
-
-class LocalMockGateway implements CangjieBackendGateway {
-  @override
-  Future<void> syncSettings({
-    required List<ProviderConfig> providers,
-    required RoleModelRouting routing,
-  }) async {}
-}
-
 class _NovelWorkspaceState {
   PlotPilotHeartbeat heartbeat = PlotPilotHeartbeat(
     state: EngineRunState.idle,
@@ -78,15 +62,12 @@ class _LiveSegmentState {
 /// Central application controller driving conversations, streaming, drawers,
 /// bottom sheets, per-novel isolation, and live PlotPilot/DSH integration.
 class CangjieController extends ChangeNotifier {
-  final CangjieBackendGateway gateway;
   final LiveCangjieGateway? liveGateway;
 
   CangjieController({
-    CangjieBackendGateway? gateway,
     LiveCangjieGateway? liveGateway,
     bool? enableLiveRuntime,
-  })  : gateway = gateway ?? LocalMockGateway(),
-        liveGateway = liveGateway ??
+  })  : liveGateway = liveGateway ??
             ((enableLiveRuntime ?? _isAndroidHost())
                 ? LiveCangjieGateway()
                 : null) {
@@ -1271,12 +1252,14 @@ class CangjieController extends ChangeNotifier {
               isOpen: idx >= 0 ? seg.traces[idx].isOpen : false,
               isStreaming: !ev.replace,
             );
+            final wasEmpty =
+                idx < 0 || (seg.traces[idx].thinkContent ?? '').trim().isEmpty;
             if (idx >= 0) {
               seg.traces[idx] = entry;
             } else {
               seg.traces.add(entry);
             }
-            rebuildAiMessage(typing: true, immediate: ev.replace || idx < 0);
+            rebuildAiMessage(typing: true, immediate: ev.replace || wasEmpty);
           case 'tool_delta':
             stopTraces(seg, thinkingOnly: true);
             if (seg.answerBuf.isNotEmpty) {
@@ -2209,7 +2192,6 @@ class CangjieController extends ChangeNotifier {
     } catch (_) {}
 
     if (_disposed) return;
-    unawaited(gateway.syncSettings(providers: providers, routing: routing));
     final lg = liveGateway;
     if (lg != null) {
       lg.invalidateSettingsSync();

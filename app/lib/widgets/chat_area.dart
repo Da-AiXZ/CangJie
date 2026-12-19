@@ -1032,7 +1032,10 @@ class _AiMessageWidget extends StatelessWidget {
       );
     }
 
-    if (message.isTyping && !isWaitingForAsk) {
+    final hasStreamingTrace = message.traces.any((t) => t.isStreaming);
+    final lastSeg = message.segments.isEmpty ? null : message.segments.last;
+    final hasActiveAnswer = lastSeg != null && lastSeg.blocks.isNotEmpty;
+    if (message.isTyping && !isWaitingForAsk && !hasStreamingTrace && !hasActiveAnswer) {
       children.add(
         _SmoothPushRow(
           key: ValueKey('${message.id}_typing_tail'),
@@ -1706,7 +1709,11 @@ class _ThinkingLedTickerState extends State<_ThinkingLedTicker>
 
   void _syncText(String raw) {
     final normalized = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
-    _singleLine = normalized.isEmpty ? '开始推演…' : normalized;
+    // Tail-slice long thoughts (matching dsh-go ThinkingTicker) to keep layout fast.
+    final sliced = normalized.length > 420
+        ? normalized.substring(normalized.length - 420)
+        : normalized;
+    _singleLine = sliced.isEmpty ? '开始推演…' : sliced;
     final now = DateTime.now();
     final deltaChars = (raw.length - _lastRawLen).clamp(0, 5000);
     _lastRawLen = raw.length;
@@ -1762,7 +1769,9 @@ class _ThinkingLedTickerState extends State<_ThinkingLedTicker>
       builder: (context, constraints) {
         _viewportW = constraints.maxWidth.isFinite ? constraints.maxWidth : 180.0;
         final double dx;
-        if (_measuredTextW <= _viewportW) {
+        if (_singleLine == '开始推演…') {
+          dx = 0.0;
+        } else if (_measuredTextW <= _viewportW) {
           // Characters appear at the right edge and glide leftward as text grows.
           dx = _viewportW - _measuredTextW;
         } else {
