@@ -704,6 +704,15 @@ class ChapterBridgeService:
             from infrastructure.persistence.database.connection import get_database
 
             db = get_database(self._db_path)
+            has_novels_tbl = db.fetch_one(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='novels'"
+            )
+            if has_novels_tbl:
+                if not db.fetch_one("SELECT 1 FROM novels WHERE id = ?", (novel_id,)):
+                    logger.debug(
+                        "跳过桥段落盘：小说已删除 novel=%s ch=%s", novel_id, chapter_number
+                    )
+                    return
             db.execute(
                 f"INSERT OR REPLACE INTO {self._TABLE} (novel_id, chapter_number, bridge_data, created_at) VALUES (?, ?, ?, ?)",
                 (novel_id, chapter_number, json.dumps(data, ensure_ascii=False), bridge.created_at),

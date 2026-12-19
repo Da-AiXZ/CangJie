@@ -70,6 +70,7 @@ class SqliteAntiAiAuditRepository:
                     novel_id, chapter_number,
                 ),
             )
+            self.db.commit()
             return existing["audit_id"]
 
         audit_id = str(uuid4())
@@ -88,6 +89,7 @@ class SqliteAntiAiAuditRepository:
                 cat_dist_json, top_pat_json, recs_json, sug_json, hits_json,
             ),
         )
+        self.db.commit()
         return audit_id
 
     def get_by_chapter(

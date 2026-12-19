@@ -549,7 +549,7 @@ class PlotPilotClient {
         'id': ((c['character_id'] ?? c['id'])?.toString().trim().isNotEmpty ==
                 true)
             ? (c['character_id'] ?? c['id']).toString().trim()
-            : 'char_${i + 1}',
+            : '${novelId}_char_${i + 1}',
         'name': resolvedName,
         'description': desc.isNotEmpty ? desc : resolvedName,
         'role': _coerceDraftText(c['role']).isNotEmpty
@@ -599,7 +599,7 @@ class PlotPilotClient {
       if (locName.isEmpty) continue;
       final locId = (rawLocs[i]['id']?.toString().trim().isNotEmpty == true)
           ? rawLocs[i]['id'].toString().trim()
-          : 'loc_${i + 1}';
+          : '${novelId}_loc_${i + 1}';
       validLocIds.add(locId);
       final desc = _coerceDraftText(
         rawLocs[i]['description'] ?? rawLocs[i]['summary'] ?? rawLocs[i]['content'],
@@ -634,7 +634,7 @@ class PlotPilotClient {
       normWs.add({
         'id': (rawWs[i]['id']?.toString().trim().isNotEmpty == true)
             ? rawWs[i]['id'].toString().trim()
-            : 'ws_${i + 1}',
+            : '${novelId}_ws_${i + 1}',
         'name': wsName,
         'setting_type': normalizeWorldSettingType(rawWs[i]['setting_type']),
         'description': wsDesc.isNotEmpty ? wsDesc : wsName,
@@ -657,7 +657,7 @@ class PlotPilotClient {
       normTl.add({
         'id': (rawTl[i]['id']?.toString().trim().isNotEmpty == true)
             ? rawTl[i]['id'].toString().trim()
-            : 'tl_${i + 1}',
+            : '${novelId}_tl_${i + 1}',
         'event': ev,
         'time_point': tp.isNotEmpty ? tp : (noteText.isNotEmpty ? noteText : '阶段${i + 1}'),
         'description': desc.isNotEmpty ? desc : ev,
@@ -678,7 +678,7 @@ class PlotPilotClient {
       normSt.add({
         'id': (rawSt[i]['id']?.toString().trim().isNotEmpty == true)
             ? rawSt[i]['id'].toString().trim()
-            : 'st_${i + 1}',
+            : '${novelId}_st_${i + 1}',
         'category': cat.isNotEmpty ? cat : 'style',
         'content': content,
       });

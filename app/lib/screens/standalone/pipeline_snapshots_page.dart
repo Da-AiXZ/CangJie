@@ -11,6 +11,14 @@ class PipelineSnapshotsPage extends StatelessWidget {
 
   const PipelineSnapshotsPage({super.key, required this.controller});
 
+  static String _formatSnapshotTime(String raw) {
+    final dt = DateTime.tryParse(raw.trim());
+    if (dt == null) return raw;
+    final l = dt.toLocal();
+    String p2(int v) => v.toString().padLeft(2, '0');
+    return '${l.year}-${p2(l.month)}-${p2(l.day)} ${p2(l.hour)}:${p2(l.minute)}';
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = controller;
@@ -51,7 +59,7 @@ class PipelineSnapshotsPage extends StatelessWidget {
                         ),
                         const SizedBox(width: 8),
                         _metricTile(
-                          'PlotPilot 缓存命中',
+                          'PlotPilot 缓存',
                           '${(hb.plotPilotCacheHitRate * 100).round()}%',
                           CangjieColors.t1,
                         ),
@@ -281,7 +289,7 @@ class PipelineSnapshotsPage extends StatelessWidget {
                             ),
                           ),
                           Text(
-                            snap.timestamp,
+                            _formatSnapshotTime(snap.timestamp),
                             style: const TextStyle(
                                 fontSize: 11, color: CangjieColors.t3),
                           ),

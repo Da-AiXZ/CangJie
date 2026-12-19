@@ -2368,10 +2368,13 @@ class CangjieController extends ChangeNotifier {
     try {
       final remote = await lg.plotpilot.listNovels();
       if (remote.isEmpty) return;
+      final remoteIds = <String>{};
       var changed = false;
       for (final m in remote) {
         final rid = (m['id'] ?? m['novel_id'])?.toString().trim() ?? '';
         if (rid.isEmpty) continue;
+        remoteIds.add(rid);
+        if (rid.startsWith('__cangjie_')) continue;
         if (novels.any((n) => n.id == rid)) continue;
         final title = (m['title'] as String?)?.trim() ?? '未命名小说';
         final genre = (m['genre'] as String?)?.trim() ?? '网文连载';
@@ -2390,6 +2393,40 @@ class CangjieController extends ChangeNotifier {
         novels.add(proj);
         _workspaceFor(rid);
         changed = true;
+      }
+      // Prune stale automated probes and remotely deleted empty PlotPilot books
+      final beforeLen = novels.length;
+      novels.removeWhere((n) {
+        if (remoteIds.contains(n.id)) return false;
+        if (n.id.startsWith('__cangjie_')) return novels.length > 1;
+        if (n.id.startsWith('p_') &&
+            n.conversations.every((c) => c.messages.isEmpty)) {
+          return true;
+        }
+        return false;
+      });
+      if (novels.isEmpty) {
+        // Safety invariant: keep at least one active novel
+        final first = remote.first;
+        final rid = (first['id'] ?? first['novel_id'])?.toString().trim() ?? 'default';
+        novels.add(NovelProject(
+          id: rid,
+          title: (first['title'] as String?)?.trim() ?? '未命名小说',
+          subtitle: (first['genre'] as String?)?.trim() ?? '网文连载',
+          genre: (first['genre'] as String?)?.trim() ?? '网文连载',
+          gradientStart: const Color(0xFF3F4B5E),
+          gradientEnd: const Color(0xFF1A2029),
+          conversations: [
+            ConversationThread(id: 'c_$rid', novelId: rid, title: '新对话'),
+          ],
+        ));
+      }
+      if (novels.length != beforeLen) {
+        changed = true;
+        if (!novels.any((n) => n.id == activeNovelId)) {
+          activeNovelId = novels.first.id;
+          activeConvId = novels.first.conversations.first.id;
+        }
       }
       if (changed) {
         if (novels.length > 1 &&

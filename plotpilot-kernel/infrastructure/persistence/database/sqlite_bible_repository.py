@@ -40,6 +40,22 @@ class SqliteBibleRepository(BibleRepository):
         conn.execute("DELETE FROM bible_world_settings WHERE novel_id = ?", (novel_id,))
         conn.execute("DELETE FROM unified_characters WHERE novel_id = ?", (novel_id,))
 
+    @staticmethod
+    def _resolve_scoped_id(conn, table: str, raw_id: str, novel_id: str) -> str:
+        """Prevent cross-novel PK collisions (e.g. two books both using 'st_1' / 'char_1')."""
+        rid = str(raw_id or "").strip()
+        if not rid:
+            rid = str(uuid.uuid4())
+        row = conn.execute(
+            f"SELECT novel_id FROM {table} WHERE id = ?",
+            (rid,),
+        ).fetchone()
+        if row is not None:
+            owner = row[0] if not hasattr(row, "keys") else row["novel_id"]
+            if owner != novel_id:
+                return f"{novel_id}:{rid}"
+        return rid
+
     def save(self, bible: Bible) -> None:
         novel_id = bible.novel_id.value
         now = self._now()
@@ -58,19 +74,31 @@ class SqliteBibleRepository(BibleRepository):
             self._clear_children(conn, novel_id)
 
             for char in bible.characters:
-                self._save_unified_character(conn, novel_id, char, now)
+                scoped_cid = self._resolve_scoped_id(
+                    conn, "unified_characters", char.character_id.value, novel_id
+                )
+                self._save_unified_character(conn, novel_id, char, now, char_id_override=scoped_cid)
 
+            seen_ws: set[str] = set()
             for ws in bible.world_settings:
+                ws_id = self._resolve_scoped_id(conn, "bible_world_settings", ws.id, novel_id)
+                if ws_id in seen_ws:
+                    ws_id = f"{ws_id}_{len(seen_ws)}"
+                seen_ws.add(ws_id)
                 conn.execute(
                     """
-                    INSERT INTO bible_world_settings
+                    INSERT OR REPLACE INTO bible_world_settings
                     (id, novel_id, name, description, setting_type, created_at, updated_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (ws.id, novel_id, ws.name, ws.description or "", ws.setting_type or "other", now, now),
+                    (ws_id, novel_id, ws.name, ws.description or "", ws.setting_type or "other", now, now),
                 )
 
+            loc_id_map: Dict[str, str] = {}
             for loc in bible.locations:
+                loc_id_map[loc.id] = self._resolve_scoped_id(conn, "bible_locations", loc.id, novel_id)
+            for loc in bible.locations:
+                parent_id = loc_id_map.get(loc.parent_id, loc.parent_id) if loc.parent_id else None
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO bible_locations
@@ -78,26 +106,31 @@ class SqliteBibleRepository(BibleRepository):
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        loc.id,
+                        loc_id_map[loc.id],
                         novel_id,
                         loc.name,
                         loc.description or "",
                         loc.location_type or "other",
-                        loc.parent_id,
+                        parent_id,
                         now,
                         now,
                     ),
                 )
 
+            seen_tl: set[str] = set()
             for order, note in enumerate(bible.timeline_notes):
+                tl_id = self._resolve_scoped_id(conn, "bible_timeline_notes", note.id, novel_id)
+                if tl_id in seen_tl:
+                    tl_id = f"{tl_id}_{len(seen_tl)}"
+                seen_tl.add(tl_id)
                 conn.execute(
                     """
-                    INSERT INTO bible_timeline_notes
+                    INSERT OR REPLACE INTO bible_timeline_notes
                     (id, novel_id, event, time_point, description, sort_order, created_at, updated_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        note.id,
+                        tl_id,
                         novel_id,
                         note.event or "",
                         note.time_point or "",
@@ -108,14 +141,19 @@ class SqliteBibleRepository(BibleRepository):
                     ),
                 )
 
+            seen_sn: set[str] = set()
             for sn in bible.style_notes:
+                sn_id = self._resolve_scoped_id(conn, "bible_style_notes", sn.id, novel_id)
+                if sn_id in seen_sn:
+                    sn_id = f"{sn_id}_{len(seen_sn)}"
+                seen_sn.add(sn_id)
                 conn.execute(
                     """
-                    INSERT INTO bible_style_notes
+                    INSERT OR REPLACE INTO bible_style_notes
                     (id, novel_id, category, content, created_at, updated_at)
                     VALUES (?, ?, ?, ?, ?, ?)
                     """,
-                    (sn.id, novel_id, sn.category, sn.content or "", now, now),
+                    (sn_id, novel_id, sn.category, sn.content or "", now, now),
                 )
 
             conn.commit()
@@ -123,8 +161,16 @@ class SqliteBibleRepository(BibleRepository):
             conn.rollback()
             raise
 
-    def _save_unified_character(self, conn, novel_id: str, char: Any, now: str) -> None:
-        cid = char.character_id.value
+    def _save_unified_character(
+        self,
+        conn,
+        novel_id: str,
+        char: Any,
+        now: str,
+        *,
+        char_id_override: Optional[str] = None,
+    ) -> None:
+        cid = char_id_override or char.character_id.value
         voice_profile = getattr(char, "voice_profile", None) or {}
         conn.execute(
             """

@@ -1458,7 +1458,11 @@ class _TraceRowWidgetState extends State<_TraceRowWidget> {
                       child: Text(
                         widget.trace.toolOutput == null && isTool
                             ? '执行中… ${widget.trace.excerpt}'.trim()
-                            : widget.trace.excerpt,
+                            : (widget.trace.kind == TraceKind.thinking &&
+                                    !widget.trace.isStreaming &&
+                                    widget.trace.excerpt == '开始推演…'
+                                ? '已完成思考'
+                                : widget.trace.excerpt),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(

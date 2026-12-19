@@ -95,46 +95,46 @@ class _HomeShellState extends State<HomeShell>
         final leftWidth = screenW * 0.78;
         final rightWidth = screenW * 0.88;
 
-        final hasOverlay = c.novelModalOpen ||
-            c.sheetOpen ||
-            c.attachMenuOpen ||
-            c.leftDrawerOpen ||
-            c.rightDrawerOpen;
-        return PopScope(
-      canPop: !hasOverlay,
-      onPopInvokedWithResult: (didPop, _) {
-        if (didPop) return;
-        if (c.novelModalOpen) {
-          c.closeNovelModal();
-        } else if (c.sheetOpen) {
-          if (c.sheetStack.length > 1) {
-            c.popSheetPage();
-          } else {
-            c.closeSheet();
-          }
-        } else if (c.attachMenuOpen) {
-          c.closeAttachMenu();
-        } else if (c.leftDrawerOpen || c.rightDrawerOpen) {
-          c.closeDrawers();
-        }
-      },
-      child: Scaffold(
-        backgroundColor: CangjieColors.bg,
-        resizeToAvoidBottomInset: false,
-        body: AnimatedBuilder(
-          animation: Listenable.merge([c, _leftAnim, _rightAnim]),
-          builder: (context, _) {
-            final lp = _leftAnim.value;
-            final rp = _rightAnim.value;
-            final activeP = max(lp, rp);
+        return Scaffold(
+          backgroundColor: CangjieColors.bg,
+          resizeToAvoidBottomInset: false,
+          body: AnimatedBuilder(
+            animation: Listenable.merge([c, _leftAnim, _rightAnim]),
+            builder: (context, _) {
+              final hasOverlay = c.novelModalOpen ||
+                  c.sheetOpen ||
+                  c.attachMenuOpen ||
+                  c.leftDrawerOpen ||
+                  c.rightDrawerOpen;
+              final lp = _leftAnim.value;
+              final rp = _rightAnim.value;
+              final activeP = max(lp, rp);
 
-            // Prototype `.app.pushed` / `.app.pushed-left` choreography:
-            // scale -> 0.972, translateX -> ±20px, radius -> 26px, 5% dim overlay
-            final appScale = lerpDouble(1.0, 0.972, activeP)!;
-            final appDx = lp * 20.0 - rp * 20.0;
-            final appRadius = 26.0 * activeP;
+              // Prototype `.app.pushed` / `.app.pushed-left` choreography:
+              // scale -> 0.972, translateX -> ±20px, radius -> 26px, 5% dim overlay
+              final appScale = lerpDouble(1.0, 0.972, activeP)!;
+              final appDx = lp * 20.0 - rp * 20.0;
+              final appRadius = 26.0 * activeP;
 
-            return Stack(
+              return PopScope(
+                canPop: !hasOverlay,
+                onPopInvokedWithResult: (didPop, _) {
+                  if (didPop) return;
+                  if (c.novelModalOpen) {
+                    c.closeNovelModal();
+                  } else if (c.sheetOpen) {
+                    if (c.sheetStack.length > 1) {
+                      c.popSheetPage();
+                    } else {
+                      c.closeSheet();
+                    }
+                  } else if (c.attachMenuOpen) {
+                    c.closeAttachMenu();
+                  } else if (c.leftDrawerOpen || c.rightDrawerOpen) {
+                    c.closeDrawers();
+                  }
+                },
+                child: Stack(
               children: [
                 // Main chat canvas
                 Transform(
@@ -309,11 +309,11 @@ class _HomeShellState extends State<HomeShell>
                     ),
                   ),
               ],
-            );
+            ),
+              );
           },
         ),
-      ),
-    );
+      );
       },
     );
   }

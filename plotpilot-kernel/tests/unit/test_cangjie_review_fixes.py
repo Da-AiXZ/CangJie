@@ -590,3 +590,157 @@ async def test_start_autopilot_batch_chapters_and_legacy_delta(monkeypatch):
             "n1", autopilot_routes.StartRequest(batch_chapters=1)
         )
     assert exc_info.value.status_code == 503
+
+
+def test_chapter_bridge_skips_save_when_novel_deleted(tmp_path, monkeypatch):
+    from application.engine.services import chapter_bridge_service
+    from infrastructure.persistence.database import connection
+
+    db_file = str(tmp_path / "bridge_race.db")
+    db = sqlite3.connect(db_file)
+    db.execute("CREATE TABLE novels (id TEXT PRIMARY KEY)")
+    db.execute("INSERT INTO novels (id) VALUES ('alive_novel')")
+    db.commit()
+    db.close()
+
+    class _WrapDb:
+        def __init__(self, path):
+            self.conn = sqlite3.connect(path)
+            self.conn.row_factory = sqlite3.Row
+
+        def execute(self, sql, params=()):
+            return self.conn.execute(sql, params)
+
+        def fetch_one(self, sql, params=()):
+            r = self.conn.execute(sql, params).fetchone()
+            return dict(r) if r else None
+
+        def commit(self):
+            self.conn.commit()
+
+    wrapped = _WrapDb(db_file)
+    monkeypatch.setattr(connection, "get_database", lambda _p=None: wrapped)
+
+    svc = chapter_bridge_service.ChapterBridgeService(llm_service=None, db_path=db_file)
+    b_deleted = chapter_bridge_service.ChapterBridge(chapter_number=1, suspense_hook="晚写")
+    b_alive = chapter_bridge_service.ChapterBridge(chapter_number=1, suspense_hook="保留")
+    svc._save_bridge("deleted_novel", 1, b_deleted)
+    svc._save_bridge("alive_novel", 1, b_alive)
+
+    assert svc.get_bridge("deleted_novel", 1) is None
+    assert svc.get_bridge("alive_novel", 1).suspense_hook == "保留"
+
+
+def test_bible_repo_prevents_cross_novel_pk_collision(tmp_path):
+    from domain.bible.entities.bible import (
+        Bible,
+        Character,
+        Location,
+        StyleNote,
+        TimelineNote,
+        WorldSetting,
+    )
+    from domain.bible.value_objects.character_id import CharacterId
+    from domain.novel.value_objects.novel_id import NovelId
+    from infrastructure.persistence.database.sqlite_bible_repository import (
+        SqliteBibleRepository,
+    )
+
+    conn = sqlite3.connect(str(tmp_path / "bible_pk.db"))
+    conn.row_factory = sqlite3.Row
+    conn.executescript(
+        """
+        CREATE TABLE bibles (id TEXT PRIMARY KEY, novel_id TEXT NOT NULL, schema_version INTEGER, extensions TEXT, created_at TEXT, updated_at TEXT);
+        CREATE TABLE unified_characters (
+            id TEXT PRIMARY KEY, novel_id TEXT NOT NULL, name TEXT, description TEXT,
+            public_profile TEXT, hidden_profile TEXT, reveal_chapter INTEGER,
+            gender TEXT, age TEXT, appearance TEXT, personality TEXT, background TEXT,
+            core_motivation TEXT, inner_lack TEXT, role TEXT, verbal_tic TEXT,
+            idle_behavior TEXT, voice_style TEXT, sentence_pattern TEXT, speech_tempo TEXT,
+            core_belief TEXT, moral_taboos_json TEXT, active_wounds_json TEXT,
+            mental_state TEXT, mental_state_reason TEXT, emotional_arc_json TEXT,
+            current_state_summary TEXT, last_updated_chapter INTEGER,
+            created_at TEXT, updated_at TEXT
+        );
+        CREATE TABLE bible_world_settings (id TEXT PRIMARY KEY, novel_id TEXT NOT NULL, name TEXT, description TEXT, setting_type TEXT, created_at TEXT, updated_at TEXT);
+        CREATE TABLE bible_locations (id TEXT PRIMARY KEY, novel_id TEXT NOT NULL, name TEXT, description TEXT, location_type TEXT, parent_id TEXT, created_at TEXT, updated_at TEXT);
+        CREATE TABLE bible_timeline_notes (id TEXT PRIMARY KEY, novel_id TEXT NOT NULL, event TEXT, time_point TEXT, description TEXT, sort_order INTEGER, created_at TEXT, updated_at TEXT);
+        CREATE TABLE bible_style_notes (id TEXT PRIMARY KEY, novel_id TEXT NOT NULL, category TEXT, content TEXT, created_at TEXT, updated_at TEXT);
+        """
+    )
+
+    class _DbWrap:
+        def get_connection(self):
+            return conn
+
+        def execute(self, sql, params=()):
+            return conn.execute(sql, params)
+
+        def fetch_one(self, sql, params=()):
+            r = conn.execute(sql, params).fetchone()
+            return dict(r) if r else None
+
+        def fetch_all(self, sql, params=()):
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    repo = SqliteBibleRepository(_DbWrap())
+    for nid, cname in [("book_a", "甲"), ("book_b", "乙")]:
+        b = Bible(id=f"bible_{nid}", novel_id=NovelId(nid))
+        b.add_character(Character(id=CharacterId("char_1"), name=cname, description="d", role="主角"))
+        b.add_world_setting(WorldSetting(id="ws_1", name=f"{cname}规则", description="d", setting_type="rule"))
+        b.add_location(Location(id="loc_1", name=f"{cname}厅", description="d", location_type="building"))
+        b.add_timeline_note(TimelineNote(id="tl_1", event=f"{cname}事", time_point="T1", description="d"))
+        b.add_style_note(StyleNote(id="st_1", category="style", content=f"{cname}文风"))
+        repo.save(b)
+
+    assert conn.execute("SELECT name FROM unified_characters WHERE novel_id='book_a'").fetchone()[0] == "甲"
+    assert conn.execute("SELECT name FROM unified_characters WHERE novel_id='book_b'").fetchone()[0] == "乙"
+    assert conn.execute("SELECT COUNT(*) FROM bible_style_notes").fetchone()[0] == 2
+    assert conn.execute("SELECT COUNT(*) FROM bible_locations").fetchone()[0] == 2
+    conn.close()
+
+
+def test_anti_ai_audit_repo_commits_insert_and_update(tmp_path):
+    from infrastructure.persistence.database.sqlite_anti_ai_audit_repository import (
+        SqliteAntiAiAuditRepository,
+    )
+
+    db_file = str(tmp_path / "audit_commit.db")
+    setup = sqlite3.connect(db_file)
+    setup.execute(
+        """
+        CREATE TABLE anti_ai_audits (
+            audit_id TEXT PRIMARY KEY, novel_id TEXT, chapter_number INTEGER,
+            total_hits INTEGER, critical_hits INTEGER, warning_hits INTEGER, info_hits INTEGER,
+            severity_score REAL, overall_assessment TEXT, hit_density REAL, critical_density REAL,
+            category_distribution TEXT, top_patterns TEXT, recommendations TEXT,
+            improvement_suggestions TEXT, hits_detail TEXT, created_at TEXT
+        )
+        """
+    )
+    setup.commit()
+    setup.close()
+
+    writer = sqlite3.connect(db_file)
+    writer.row_factory = sqlite3.Row
+
+    class _W:
+        def execute(self, sql, params=()):
+            return writer.execute(sql, params)
+
+        def fetch_one(self, sql, params=()):
+            r = writer.execute(sql, params).fetchone()
+            return dict(r) if r else None
+
+        def commit(self):
+            writer.commit()
+
+    repo = SqliteAntiAiAuditRepository(_W())
+    repo.upsert("n1", 1, 2, 0, 2, 0, 12.0, "轻微")
+    # Verify visibility from an independent connection (proves commit() actually ran!)
+    reader = sqlite3.connect(db_file)
+    assert reader.execute("SELECT total_hits FROM anti_ai_audits WHERE novel_id='n1' AND chapter_number=1").fetchone()[0] == 2
+    repo.upsert("n1", 1, 5, 1, 3, 1, 25.0, "中等")
+    assert reader.execute("SELECT total_hits FROM anti_ai_audits WHERE novel_id='n1' AND chapter_number=1").fetchone()[0] == 5
+    writer.close()
+    reader.close()

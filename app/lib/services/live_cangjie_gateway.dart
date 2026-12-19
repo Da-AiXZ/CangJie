@@ -1043,7 +1043,14 @@ class LiveCangjieGateway {
     final castChars = (castRaw['characters'] as List?) ?? const [];
     final bibleRaw = results[4] as Map<String, dynamic>;
     final bibleChars = (bibleRaw['characters'] as List?) ?? const [];
-    final charsRaw = castChars.isNotEmpty ? castChars : bibleChars;
+    final rawIdRe = RegExp(r'^(char|c)_\d+$');
+    final charsRaw = (bibleChars.isNotEmpty ? bibleChars : castChars)
+        .where((item) {
+          if (item is! Map) return false;
+          final name = (item['name'] ?? '').toString().trim();
+          return name.isNotEmpty && !rawIdRe.hasMatch(name);
+        })
+        .toList();
     final palette = [
       (const Color(0xFF3F4B5E), const Color(0xFF1A2029)),
       (const Color(0xFF8D7A5F), const Color(0xFF4A3C2B)),
@@ -1119,11 +1126,14 @@ class LiveCangjieGateway {
 
     final triplesRaw = results[6] as List<Map<String, dynamic>>;
     final triples = triplesRaw.map((t) {
+      final subj = (t['subject'] ?? t['subject_id'] ?? t['subject_name'] ?? '').toString();
+      final rel = (t['predicate'] ?? t['relation'] ?? '').toString();
+      final obj = (t['object'] ?? t['object_id'] ?? t['object_name'] ?? '').toString();
       return KnowledgeTriple(
-        id: (t['id'] as String?) ?? '${t['subject']}_${t['object']}',
-        subject: (t['subject'] as String?) ?? '',
-        relation: (t['predicate'] as String?) ?? (t['relation'] as String?) ?? '',
-        object: (t['object'] as String?) ?? '',
+        id: (t['id'] as String?) ?? '${subj}_$obj',
+        subject: subj,
+        relation: rel,
+        object: obj,
         chapterNumber: (t['chapter_number'] as num?)?.toInt() ?? 1,
         confirmed: (t['confirmed'] as bool?) ?? true,
       );

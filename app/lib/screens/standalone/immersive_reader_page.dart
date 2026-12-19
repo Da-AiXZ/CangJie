@@ -130,14 +130,19 @@ class ImmersiveReaderPage extends StatelessWidget {
                               ),
                             ],
                           ),
-                          const SizedBox(height: 8),
-                          Text(
-                            '目标：${ch.goal}',
-                            style: const TextStyle(
-                                fontSize: 12,
-                                height: 1.5,
-                                color: CangjieColors.t2),
-                          ),
+                          if (ch.goal.trim().isNotEmpty ||
+                              ch.generationHint.trim().isNotEmpty) ...[
+                            const SizedBox(height: 8),
+                            Text(
+                              ch.goal.trim().isNotEmpty
+                                  ? '目标：${ch.goal}'
+                                  : '约束：${ch.generationHint}',
+                              style: const TextStyle(
+                                  fontSize: 12,
+                                  height: 1.5,
+                                  color: CangjieColors.t2),
+                            ),
+                          ],
                         ],
                       ),
                     ),
