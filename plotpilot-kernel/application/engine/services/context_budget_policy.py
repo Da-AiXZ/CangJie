@@ -14,7 +14,12 @@ def truncate_t0_slots(
 ) -> int:
     """Keep T0 slots in insertion order and truncate the first overflowing slot."""
     total = 0
+    truncated = False
     for slot in t0_slots.values():
+        if truncated:
+            slot.content = ""
+            slot.tokens = 0
+            continue
         if total + slot.tokens <= budget:
             total += slot.tokens
             continue
@@ -25,7 +30,10 @@ def truncate_t0_slots(
             slot.content = slot.content[:target_chars] + "..."
             slot.tokens = remaining
             total += remaining
-        break
+        else:
+            slot.content = ""
+            slot.tokens = 0
+        truncated = True
     return total
 
 

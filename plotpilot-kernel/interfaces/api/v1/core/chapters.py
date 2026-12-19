@@ -34,9 +34,9 @@ logger = logging.getLogger(__name__)
 
 
 def _get_draft_repo() -> ChapterDraftRepository:
-    from infrastructure.persistence.database.connection import DatabaseConnection
+    from infrastructure.persistence.database.connection import get_database
     db_path = get_db_path()
-    return ChapterDraftRepository(DatabaseConnection(db_path))
+    return ChapterDraftRepository(get_database(db_path))
 
 
 async def _run_chapter_aftermath(
@@ -287,7 +287,7 @@ async def update_chapter(
 
     content = request.content
     micro_beats_dicts: Optional[List[Dict[str, Any]]] = None
-    if request.micro_beats:
+    if request.micro_beats is not None:
         micro_beats_dicts = [b.model_dump() for b in request.micro_beats]
         knowledge_service.patch_chapter_micro_beats(
             novel_id, chapter_number, micro_beats_dicts

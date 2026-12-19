@@ -334,4 +334,59 @@ describe('Cangjie Lossless Claw Memory (LCM) & Cross-Session Novel Ledger', () =
     expect(requestTexts).toContain('stage_1_concept')
     expect(requestTexts.indexOf('### 0. 用户核心铁律')).toBeLessThan(requestTexts.indexOf('### 1. 已拍板锚点'))
   })
+
+  it('handles CJK full_text grep, delimited cross-novel ledger hashes, XML escaping, and partial spec board updates', () => {
+    const lease = acquireLcmDatabase(':memory:')
+    onTestFinished(() => lease.release())
+    const store = new LcmStore(lease)
+
+    store.bindSessionNovel('s-cjk', 'novel"a<b')
+    store.recordLedgerEntry({
+      novelId: 'ab',
+      action: 'confirm_iron_rule',
+      topicKey: 'c',
+      summary: '书AB铁律',
+    })
+    store.recordLedgerEntry({
+      novelId: 'a',
+      action: 'confirm_iron_rule',
+      topicKey: 'bc',
+      summary: '书A铁律',
+    })
+    expect(store.queryLedger('ab').ironRules[0]?.summary).toBe('书AB铁律')
+    expect(store.queryLedger('a').ironRules[0]?.summary).toBe('书A铁律')
+
+    store.recordLedgerEntry({
+      novelId: 'novel"a<b',
+      action: 'confirm_anchor',
+      topicKey: 'origin',
+      summary: '锚点正文',
+    })
+    const xml = store.formatLedgerInjectionText('novel"a<b')
+    expect(xml).toContain('novel_id="novel&quot;a&lt;b"')
+
+    // Insert message & summary containing Chinese substring and test full_text search + expand plain text
+    lease.db.prepare(
+      'INSERT INTO lcm_messages (conversation_id, seq, role, source_kind, content, raw_json, token_count, created_at) VALUES (?, 1, ?, ?, ?, ?, 10, ?)',
+    ).run(
+      store.ensureConversation('s-cjk', 'novel"a<b'),
+      'user',
+      'user',
+      '秘宝暗号：青萍剑胎藏于昆仑山阴寒泉底第9层阵眼',
+      '{}',
+      new Date().toISOString(),
+    )
+    const msgHits = store.grep({ pattern: '青萍剑胎', mode: 'full_text', sessionId: 's-cjk' })
+    expect(msgHits.length).toBe(1)
+
+    const sumId = store.createSummaryNode({
+      sessionId: 's-cjk',
+      content: '摘要含括号(测试)[未闭合',
+      shadowedSeqs: [1],
+      childSummaryIds: [],
+    })
+    const expanded = store.expandSummaries({ query: '括号(测试)[未闭合', sessionId: 's-cjk' })
+    expect(expanded.citedSummaryIds).toEqual([sumId])
+    expect(() => store.grep({ pattern: '[unclosed', mode: 'regex', sessionId: 's-cjk' })).toThrow('Invalid regex')
+  })
 })

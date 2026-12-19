@@ -95,8 +95,12 @@ class PlotPilotClient {
   }
 
   Future<Map<String, dynamic>> getNovel(String novelId) async {
-    final data = await _request('GET', '/api/v1/novels/$novelId');
+    final data = await _request('GET', '/api/v1/novels/${_enc(novelId)}');
     return (data as Map).cast<String, dynamic>();
+  }
+
+  Future<void> deleteNovel(String novelId) async {
+    await _request('DELETE', '/api/v1/novels/${_enc(novelId)}');
   }
 
   Future<Map<String, dynamic>> updateNovel(
@@ -432,8 +436,9 @@ class PlotPilotClient {
   /// Deterministically commit an audited BlueprintPlanDraft JSON into PlotPilot
   /// after explicit user approval from the Plan Card UI.
   Future<Map<String, dynamic>> commitBlueprintPlan(
-    Map<String, dynamic> draftJson,
-  ) async {
+    Map<String, dynamic> draftJson, {
+    bool autoApprove = true,
+  }) async {
     final novelId = (draftJson['novel_id'] ?? '').toString().trim();
     if (novelId.isEmpty) {
       throw PlotPilotException(400, 'Plan 缺少 novel_id，无法提交到 PlotPilot');
@@ -495,7 +500,7 @@ class PlotPilotClient {
         specialRequirements: specialCombined.isNotEmpty ? specialCombined : null,
       );
     }
-    await updateAutoApproveMode(novelId, true);
+    await updateAutoApproveMode(novelId, autoApprove);
 
     final snap = await createSnapshot(
       novelId: novelId,
@@ -686,23 +691,33 @@ class PlotPilotClient {
     final rawFs =
         (draftJson['foreshadows'] as List?)?.whereType<Map>().toList() ??
             const [];
-    for (var i = 0; i < rawFs.length; i++) {
-      final f = rawFs[i];
-      final question = _coerceDraftText(
-        f['question'] ?? f['hook'] ?? f['clue'] ?? f['description'],
-      );
-      if (question.isEmpty) continue;
-      final ch = (f['chapter'] as num?)?.toInt() ?? 1;
-      await addForeshadow(novelId, {
-        'entry_id': (f['entry_id']?.toString().trim().isNotEmpty == true)
+    if (rawFs.isNotEmpty) {
+      final existingFs = await listForeshadows(novelId);
+      final existingFsIds = existingFs
+          .map((e) => (e['entry_id'] ?? e['id'] ?? '').toString().trim())
+          .where((id) => id.isNotEmpty)
+          .toSet();
+      for (var i = 0; i < rawFs.length; i++) {
+        final f = rawFs[i];
+        final question = _coerceDraftText(
+          f['question'] ?? f['hook'] ?? f['clue'] ?? f['description'],
+        );
+        if (question.isEmpty) continue;
+        final entryId = (f['entry_id']?.toString().trim().isNotEmpty == true)
             ? f['entry_id'].toString().trim()
-            : 'fsh_${i + 1}',
-        'chapter': ch >= 1 ? ch : 1,
-        'character_id': _coerceDraftText(f['character_id']).isNotEmpty
-            ? _coerceDraftText(f['character_id'])
-            : (chars.isNotEmpty ? chars.first['id'].toString() : 'protagonist'),
-        'question': question,
-      });
+            : 'fsh_${i + 1}';
+        if (existingFsIds.contains(entryId)) continue;
+        final ch = _parseIntField(f['chapter']) ?? 1;
+        await addForeshadow(novelId, {
+          'entry_id': entryId,
+          'chapter': ch >= 1 ? ch : 1,
+          'character_id': _coerceDraftText(f['character_id']).isNotEmpty
+              ? _coerceDraftText(f['character_id'])
+              : (chars.isNotEmpty ? chars.first['id'].toString() : 'protagonist'),
+          'question': question,
+        });
+        existingFsIds.add(entryId);
+      }
     }
 
     final rawStruct =
@@ -712,33 +727,36 @@ class PlotPilotClient {
         (draftJson['opening_chapters'] as List?)?.whereType<Map>().toList() ??
             const [];
     final sortedCh = List<Map>.from(rawCh)
-      ..sort((a, b) => ((a['chapter_number'] as num?)?.toInt() ?? 1)
-          .compareTo((b['chapter_number'] as num?)?.toInt() ?? 1));
+      ..sort((a, b) => (_parseIntField(a['chapter_number']) ?? 1)
+          .compareTo(_parseIntField(b['chapter_number']) ?? 1));
 
     final volumeIds = <int, String>{};
     final actIds = <int, String>{};
     final existingChapterNumbers = <int>{};
-    try {
-      final existingStruct = await getStructure(novelId);
-      final tree = existingStruct['tree'];
-      final rawNodes = (tree is Map ? tree['nodes'] : null) ??
-          existingStruct['nodes'];
-      if (rawNodes is List) {
-        for (final item in rawNodes.whereType<Map>()) {
-          final nType = (item['node_type'] ?? '').toString();
-          final numVal = (item['number'] as num?)?.toInt() ?? 0;
-          final idVal = (item['id'] ?? '').toString().trim();
-          if (nType == 'volume' && numVal > 0 && idVal.isNotEmpty) {
-            volumeIds.putIfAbsent(numVal, () => idVal);
-          } else if (nType == 'act' && numVal > 0 && idVal.isNotEmpty) {
-            actIds.putIfAbsent(numVal, () => idVal);
-          } else if (nType == 'chapter' && numVal > 0) {
-            existingChapterNumbers.add(numVal);
-          }
+    final existingStruct = await getStructure(novelId);
+    final tree = existingStruct['tree'];
+    final rawNodes = (tree is Map ? tree['nodes'] : null) ??
+        existingStruct['nodes'];
+    void visitStructureNodes(List<dynamic> nodes) {
+      for (final item in nodes.whereType<Map>()) {
+        final nType = (item['node_type'] ?? '').toString();
+        final numVal = _parseIntField(item['number']) ?? 0;
+        final idVal = (item['id'] ?? '').toString().trim();
+        if (nType == 'volume' && numVal > 0 && idVal.isNotEmpty) {
+          volumeIds.putIfAbsent(numVal, () => idVal);
+        } else if (nType == 'act' && numVal > 0 && idVal.isNotEmpty) {
+          actIds.putIfAbsent(numVal, () => idVal);
+        } else if (nType == 'chapter' && numVal > 0) {
+          existingChapterNumbers.add(numVal);
+        }
+        final children = item['children'];
+        if (children is List) {
+          visitStructureNodes(children);
         }
       }
-    } catch (_) {
-      // Fall back to fresh creation if structure lookup fails.
+    }
+    if (rawNodes is List) {
+      visitStructureNodes(rawNodes);
     }
 
     for (final s in rawStruct.where((n) => n['node_type'] == 'volume')) {
@@ -920,62 +938,75 @@ class PlotPilotClient {
     );
   }
 
+  static String _enc(String segment) => Uri.encodeComponent(segment);
+
+  static int? _parseIntField(Object? raw) {
+    if (raw is int) return raw;
+    if (raw is num) return raw.toInt();
+    if (raw is String) return int.tryParse(raw.trim());
+    return null;
+  }
+
   Future<Map<String, dynamic>> getBible(String novelId) async {
     try {
-      final data =
-          await _request('GET', '/api/v1/bible/novels/$novelId/bible');
+      final data = await _request('GET', '/api/v1/bible/novels/${_enc(novelId)}/bible');
       return (data as Map?)?.cast<String, dynamic>() ?? const {};
-    } on PlotPilotException {
-      return const {};
+    } on PlotPilotException catch (e) {
+      if (e.statusCode == 404) return const {};
+      rethrow;
     }
   }
 
   Future<Map<String, dynamic>> getKnowledge(String novelId) async {
     try {
-      final data = await _request('GET', '/api/v1/novels/$novelId/knowledge');
+      final data = await _request('GET', '/api/v1/novels/${_enc(novelId)}/knowledge');
       return (data as Map?)?.cast<String, dynamic>() ?? const {};
-    } on PlotPilotException {
-      return const {};
+    } on PlotPilotException catch (e) {
+      if (e.statusCode == 404) return const {};
+      rethrow;
     }
   }
 
   Future<Map<String, dynamic>> getStructure(String novelId) async {
     try {
-      final data = await _request('GET', '/api/v1/novels/$novelId/structure');
+      final data = await _request('GET', '/api/v1/novels/${_enc(novelId)}/structure');
       return (data as Map?)?.cast<String, dynamic>() ?? const {};
-    } on PlotPilotException {
-      return const {};
+    } on PlotPilotException catch (e) {
+      if (e.statusCode == 404) return const {};
+      rethrow;
     }
   }
 
   Future<Map<String, dynamic>> getCastGraph(String novelId) async {
     try {
-      final data = await _request('GET', '/api/v1/novels/$novelId/cast');
+      final data = await _request('GET', '/api/v1/novels/${_enc(novelId)}/cast');
       return (data as Map?)?.cast<String, dynamic>() ?? const {};
-    } on PlotPilotException {
-      return const {};
+    } on PlotPilotException catch (e) {
+      if (e.statusCode == 404) return const {};
+      rethrow;
     }
   }
 
   Future<Map<String, dynamic>> getWorldbuilding(String novelId) async {
     try {
-      final data = await _request('GET', '/api/v1/novels/$novelId/worldbuilding');
+      final data = await _request('GET', '/api/v1/novels/${_enc(novelId)}/worldbuilding');
       return (data as Map?)?.cast<String, dynamic>() ?? const {};
-    } on PlotPilotException {
-      return const {};
+    } on PlotPilotException catch (e) {
+      if (e.statusCode == 404) return const {};
+      rethrow;
     }
   }
 
   Future<List<Map<String, dynamic>>> listForeshadows(String novelId) async {
     try {
-      final data =
-          await _request('GET', '/api/v1/novels/$novelId/foreshadow-ledger');
+      final data = await _request('GET', '/api/v1/novels/${_enc(novelId)}/foreshadow-ledger');
       if (data is List) {
         return data.whereType<Map>().map((e) => e.cast<String, dynamic>()).toList();
       }
       return const [];
-    } on PlotPilotException {
-      return const [];
+    } on PlotPilotException catch (e) {
+      if (e.statusCode == 404) return const [];
+      rethrow;
     }
   }
 
@@ -983,26 +1014,34 @@ class PlotPilotClient {
     try {
       final data = await _request(
         'GET',
-        '/api/v1/knowledge-graph/novels/$novelId/triples',
+        '/api/v1/knowledge-graph/novels/${_enc(novelId)}/triples',
       );
       if (data is List) {
         return data.whereType<Map>().map((e) => e.cast<String, dynamic>()).toList();
       }
-      if (data is Map && data['triples'] is List) {
-        return (data['triples'] as List)
-            .whereType<Map>()
-            .map((e) => e.cast<String, dynamic>())
-            .toList();
+      if (data is Map) {
+        final direct = data['triples'];
+        if (direct is List) {
+          return direct.whereType<Map>().map((e) => e.cast<String, dynamic>()).toList();
+        }
+        final inner = data['data'];
+        if (inner is Map && inner['triples'] is List) {
+          return (inner['triples'] as List)
+              .whereType<Map>()
+              .map((e) => e.cast<String, dynamic>())
+              .toList();
+        }
       }
       return const [];
-    } on PlotPilotException {
-      return const [];
+    } on PlotPilotException catch (e) {
+      if (e.statusCode == 404) return const [];
+      rethrow;
     }
   }
 
   Future<List<Map<String, dynamic>>> listSnapshots(String novelId) async {
     try {
-      final data = await _request('GET', '/api/v1/novels/$novelId/snapshots');
+      final data = await _request('GET', '/api/v1/novels/${_enc(novelId)}/snapshots');
       if (data is Map && data['snapshots'] is List) {
         return (data['snapshots'] as List)
             .whereType<Map>()
@@ -1010,8 +1049,9 @@ class PlotPilotClient {
             .toList();
       }
       return const [];
-    } on PlotPilotException {
-      return const [];
+    } on PlotPilotException catch (e) {
+      if (e.statusCode == 404) return const [];
+      rethrow;
     }
   }
 
@@ -1023,7 +1063,7 @@ class PlotPilotClient {
   }) async {
     final data = await _request(
       'POST',
-      '/api/v1/novels/$novelId/snapshots',
+      '/api/v1/novels/${_enc(novelId)}/snapshots',
       body: {
         'trigger_type': triggerType,
         'name': name,
@@ -1038,30 +1078,25 @@ class PlotPilotClient {
     try {
       final data = await _request(
         'GET',
-        '/api/v1/novels/$novelId/macro-refactor/breakpoints',
+        '/api/v1/novels/${_enc(novelId)}/macro-refactor/breakpoints',
       );
       if (data is List) {
         return data.whereType<Map>().map((e) => e.cast<String, dynamic>()).toList();
       }
       return const [];
-    } on PlotPilotException {
-      return const [];
+    } on PlotPilotException catch (e) {
+      if (e.statusCode == 404 || e.statusCode == 422) return const [];
+      rethrow;
     }
   }
 
-  Future<Map<String, dynamic>> getStoryStructure(String novelId) async {
-    try {
-      final data = await _request('GET', '/api/v1/novels/$novelId/structure');
-      return (data as Map?)?.cast<String, dynamic>() ?? const {};
-    } on PlotPilotException {
-      return const {};
-    }
-  }
+  Future<Map<String, dynamic>> getStoryStructure(String novelId) =>
+      getStructure(novelId);
 
   Future<void> rollbackSnapshot(String novelId, String snapshotId) async {
     await _request(
       'POST',
-      '/api/v1/novels/$novelId/snapshots/$snapshotId/rollback',
+      '/api/v1/novels/${_enc(novelId)}/snapshots/${_enc(snapshotId)}/rollback',
     );
   }
 
@@ -1073,26 +1108,26 @@ class PlotPilotClient {
     final body = <String, dynamic>{};
     if (maxAutoChapters != null) body['max_auto_chapters'] = maxAutoChapters;
     if (targetChapters != null) body['target_chapters'] = targetChapters;
-    await _request('POST', '/api/v1/autopilot/$novelId/start', body: body);
+    await _request('POST', '/api/v1/autopilot/${_enc(novelId)}/start', body: body);
   }
 
   Future<void> stopAutopilot(String novelId) async {
-    await _request('POST', '/api/v1/autopilot/$novelId/stop', body: {});
+    await _request('POST', '/api/v1/autopilot/${_enc(novelId)}/stop', body: {});
   }
 
   Future<void> resumeAutopilot(String novelId) async {
-    await _request('POST', '/api/v1/autopilot/$novelId/resume', body: {});
+    await _request('POST', '/api/v1/autopilot/${_enc(novelId)}/resume', body: {});
   }
 
   Future<Map<String, dynamic>> getAiInvocation(String sessionId) async {
-    final data = await _request('GET', '/api/v1/ai-invocations/$sessionId');
+    final data = await _request('GET', '/api/v1/ai-invocations/${_enc(sessionId)}');
     return (data as Map?)?.cast<String, dynamic>() ?? const {};
   }
 
   Future<Map<String, dynamic>> resumeAiInvocation(String sessionId) async {
     final data = await _request(
       'POST',
-      '/api/v1/ai-invocations/$sessionId/resume',
+      '/api/v1/ai-invocations/${_enc(sessionId)}/resume',
       body: {'resumed_by': 'cangjie_user'},
     );
     return (data as Map?)?.cast<String, dynamic>() ?? const {};
@@ -1115,7 +1150,7 @@ class PlotPilotClient {
       }
       final acc = await _request(
         'POST',
-        '/api/v1/ai-invocations/$sessionId/accept',
+        '/api/v1/ai-invocations/${_enc(sessionId)}/accept',
         body: {'attempt_id': attemptId, 'accepted_by': 'cangjie_user'},
       );
       if (acc is Map) {
@@ -1132,7 +1167,7 @@ class PlotPilotClient {
       }
       final res = await _request(
         'POST',
-        '/api/v1/ai-invocations/$sessionId/commits',
+        '/api/v1/ai-invocations/${_enc(sessionId)}/commits',
         body: {'decision_id': decisionId},
       );
       if (res is Map) commitRes = res.cast<String, dynamic>();
@@ -1149,14 +1184,14 @@ class PlotPilotClient {
     }
     await _request(
       'POST',
-      '/api/v1/ai-invocations/$sessionId/reject',
+      '/api/v1/ai-invocations/${_enc(sessionId)}/reject',
       body: {'attempt_id': attemptId, 'accepted_by': 'cangjie_user'},
     );
   }
 
   Future<Map<String, dynamic>> getAutopilotStatus(String novelId) async {
     try {
-      final data = await _request('GET', '/api/v1/autopilot/$novelId/status');
+      final data = await _request('GET', '/api/v1/autopilot/${_enc(novelId)}/status');
       return (data as Map?)?.cast<String, dynamic>() ?? const {};
     } on PlotPilotException {
       return const {};
@@ -1229,35 +1264,73 @@ class PlotPilotClient {
     HttpClientRequest? activeReq;
     var closed = false;
 
+    void emitDataLines(List<String> lines) {
+      final dataLines = <String>[];
+      void flushEvent() {
+        if (dataLines.isEmpty) return;
+        final payload = dataLines.join('\n').trim();
+        dataLines.clear();
+        if (payload.isEmpty || payload == '[DONE]') return;
+        try {
+          final decoded = jsonDecode(payload);
+          if (decoded is Map && !controller.isClosed) {
+            controller.add(decoded.cast<String, dynamic>());
+          }
+        } catch (_) {
+          // ignore non-json heartbeat comments
+        }
+      }
+
+      for (final rawLine in lines) {
+        final line = rawLine.trimRight();
+        if (line.isEmpty) {
+          flushEvent();
+          continue;
+        }
+        if (line.startsWith('data:')) {
+          dataLines.add(line.substring(5).trimLeft());
+        }
+      }
+      flushEvent();
+    }
+
     () async {
       try {
-        final uri = Uri.parse('$baseUrl/api/v1/autopilot/$novelId/stream');
-        activeReq = await _http.getUrl(uri);
-        activeReq!.headers.set(HttpHeaders.acceptHeader, 'text/event-stream');
-        final res = await activeReq!.close();
+        final uri = Uri.parse('$baseUrl/api/v1/autopilot/${_enc(novelId)}/stream');
+        final req = await _http.getUrl(uri).timeout(const Duration(seconds: 8));
+        if (closed) {
+          req.abort();
+          return;
+        }
+        activeReq = req;
+        req.headers.set(HttpHeaders.acceptHeader, 'text/event-stream');
+        final res = await req.close().timeout(const Duration(seconds: 10));
+        if (closed) {
+          req.abort();
+          return;
+        }
+        if (res.statusCode >= 400) {
+          await res.drain<void>();
+          if (!controller.isClosed) {
+            controller.add({'type': 'stream_error', 'message': 'HTTP ${res.statusCode}'});
+          }
+          return;
+        }
         var buffer = '';
         await for (final chunk in res.transform(utf8.decoder)) {
           if (closed) break;
           buffer += chunk;
-          final lines = buffer.split('\n');
-          buffer = lines.removeLast();
-          for (final rawLine in lines) {
-            final line = rawLine.trim();
-            if (!line.startsWith('data:')) continue;
-            final payload = line.substring(5).trim();
-            if (payload.isEmpty || payload == '[DONE]') continue;
-            try {
-              final decoded = jsonDecode(payload);
-              if (decoded is Map) {
-                controller.add(decoded.cast<String, dynamic>());
-              }
-            } catch (_) {
-              // ignore non-json heartbeat comments
-            }
+          final parts = buffer.split('\n\n');
+          buffer = parts.removeLast();
+          for (final block in parts) {
+            emitDataLines(block.split('\n'));
           }
         }
+        if (!closed && buffer.trim().isNotEmpty) {
+          emitDataLines(buffer.split('\n'));
+        }
       } catch (e) {
-        if (!closed) {
+        if (!closed && !controller.isClosed) {
           controller.add({'type': 'stream_error', 'message': e.toString()});
         }
       } finally {

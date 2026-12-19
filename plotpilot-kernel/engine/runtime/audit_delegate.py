@@ -380,9 +380,8 @@ async def run_chapter_audit(host: Any, novel: Novel) -> None:
         )
     elif host.aftermath_pipeline:
         try:
-            _mb = host._pending_chapter_micro_beats.pop(
-                (novel.novel_id.value, chapter_num), None
-            )
+            _pending_mb = getattr(host, "_pending_chapter_micro_beats", None)
+            _mb = _pending_mb.pop((novel.novel_id.value, chapter_num), None) if isinstance(_pending_mb, dict) else None
             voice_result = drift_result if drift_result.get("similarity_score") is not None else None
             drift_result = await host._call_with_timeout(
                 host.aftermath_pipeline.run_after_chapter_saved(
@@ -443,7 +442,11 @@ async def run_chapter_audit(host: Any, novel: Novel) -> None:
     tension_composite = drift_result.get("tension_composite") if drift_result else None
     tension = 0
     tension_evaluated = False
-    if tension_composite is not None and tension_composite > 0:
+    if (
+        isinstance(tension_composite, (int, float))
+        and not isinstance(tension_composite, bool)
+        and tension_composite > 0
+    ):
         tension = int(tension_composite)  # 直接存 0-100，不再 /10 降级
         tension_evaluated = True
         logger.info(f"[{novel.novel_id}] 章节 {chapter_num} 多维张力值：{tension}/100")
@@ -573,7 +576,8 @@ async def run_chapter_audit(host: Any, novel: Novel) -> None:
     # 5. 全书完成检测与单轮上限保护（用轻量 COUNT 查询替代 list_by_novel，减少 DB 锁持有时间）
     completed_count = host._count_completed_chapters(NovelId(novel.novel_id.value))
     max_auto = int(getattr(novel, "max_auto_chapters", 9999) or 9999)
-    book_done = completed_count >= novel.target_chapters
+    target_chapters = int(getattr(novel, "target_chapters", 0) or 0)
+    book_done = target_chapters > 0 and completed_count >= target_chapters
     batch_done = (not book_done) and (max_auto > 0) and (completed_count >= max_auto)
 
     if pause_gate:
@@ -661,6 +665,7 @@ async def run_chapter_audit(host: Any, novel: Novel) -> None:
         target_chapters=novel.target_chapters,
         target_words_per_chapter=novel.target_words_per_chapter,
         autopilot_status=novel.autopilot_status.value,
+        max_auto_chapters=max_auto,
         consecutive_error_count=novel.consecutive_error_count,
     )
 
@@ -684,16 +689,17 @@ async def run_chapter_audit(host: Any, novel: Novel) -> None:
     # 🔗 衔接引擎：审计完成后提取章节桥段（供下一章首段衔接使用）
     await host._extract_chapter_bridge(novel.novel_id.value, chapter_num, content)
 
-    # ── 停止检查：审计落盘完成后 ──
-    if not host._is_still_running(novel):
+    # ── 停止检查：审计落盘完成后（区分用户主动停止 vs 达到 batch_done / book_done 正常收尾）──
+    if not host._is_still_running(novel) and not (batch_done or book_done):
         logger.info(f"[{novel.novel_id}] 用户已停止（审计落盘后），跳过摘要生成")
         return
 
-    # 6. 自动触发宏观诊断（卷完结或约 6 万字间隔；静默注入，无前端提案交互）
-    await host._auto_trigger_macro_diagnosis(novel, completed_count)
+    # 6. 自动触发宏观诊断（仅运行态执行；批上限或完本收尾直接跳至摘要钩子）
+    if host._is_still_running(novel):
+        await host._auto_trigger_macro_diagnosis(novel, completed_count)
 
     # ── 停止检查：宏观诊断完成后 ──
-    if not host._is_still_running(novel):
+    if not host._is_still_running(novel) and not (batch_done or book_done):
         logger.info(f"[{novel.novel_id}] 用户已停止（宏观诊断后），跳过摘要生成")
         return
 

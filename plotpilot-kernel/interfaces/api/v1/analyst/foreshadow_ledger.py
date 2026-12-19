@@ -73,7 +73,7 @@ def _entry_to_response(entry: SubtextLedgerEntry) -> SubtextEntryResponse:
     )
 
 
-def _run_sync(fn, timeout: float = _DB_TIMEOUT_SECONDS):
+async def _run_sync(fn, timeout: float = _DB_TIMEOUT_SECONDS):
     """🔥 统一辅助：将同步 DB 操作移到线程池，带超时保护。
 
     避免同步 SQLite 操作阻塞 FastAPI 事件循环，
@@ -82,7 +82,7 @@ def _run_sync(fn, timeout: float = _DB_TIMEOUT_SECONDS):
     import asyncio
     loop = asyncio.get_running_loop()
     try:
-        return asyncio.wait_for(
+        return await asyncio.wait_for(
             loop.run_in_executor(None, fn),
             timeout=timeout,
         )
@@ -150,10 +150,20 @@ async def list_subtext_entries(
 
             from domain.novel.value_objects.foreshadowing import ForeshadowingStatus
 
+            importance_map = {1: "low", 2: "medium", 3: "high", 4: "critical"}
             for f in registry.foreshadowings:
                 entry_status = "pending" if f.status == ForeshadowingStatus.PLANTED else "consumed"
                 if status and entry_status != status:
                     continue
+                resolve_ch = getattr(f, "suggested_resolve_chapter", None)
+                window = (
+                    max(0, resolve_ch - f.planted_in_chapter)
+                    if isinstance(resolve_ch, int) and resolve_ch >= f.planted_in_chapter
+                    else None
+                )
+                imp_raw = getattr(f, "importance", None)
+                imp_val = getattr(imp_raw, "value", imp_raw)
+                imp_label = importance_map.get(imp_val, "medium") if isinstance(imp_val, int) else (str(imp_val).lower() if imp_val else "medium")
                 results.append(
                     SubtextEntryResponse(
                         id=f.id,
@@ -162,6 +172,9 @@ async def list_subtext_entries(
                         question=f.description,
                         status=entry_status,
                         consumed_at_chapter=f.resolved_in_chapter,
+                        suggested_resolve_chapter=resolve_ch,
+                        resolve_chapter_window=window,
+                        importance=imp_label,
                         created_at=datetime.utcnow().isoformat(),
                     )
                 )

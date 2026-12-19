@@ -80,7 +80,16 @@ class SmoothFold extends StatelessWidget {
             offset: open ? Offset.zero : const Offset(0, -0.04),
             duration: duration,
             curve: CangjieCurves.ease,
-            child: child,
+            child: IgnorePointer(
+              ignoring: !open,
+              child: ExcludeFocus(
+                excluding: !open,
+                child: ExcludeSemantics(
+                  excluding: !open,
+                  child: child,
+                ),
+              ),
+            ),
           ),
         ),
       ),

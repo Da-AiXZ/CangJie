@@ -1,0 +1,407 @@
+import asyncio
+import json
+import sqlite3
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+from fastapi import HTTPException
+
+from application.ai_invocation.variable_projection import (
+    _character_card,
+    _characters_brief,
+    _locations_brief,
+    _worldbuilding_context,
+)
+from application.blueprint.services.story_structure_service import StoryStructureService
+from application.engine.services.autopilot_recovery_policy import AutopilotRecoveryPolicy
+from application.engine.services.context_budget_models import ContextSlot, PriorityTier
+from application.engine.services.context_budget_policy import truncate_t0_slots
+from application.engine.services.query_service import QueryService
+from application.engine.services.shared_state_repository import NovelState
+from domain.novel.entities.novel import AutopilotStatus
+from domain.structure.story_node import NodeType, StoryNode
+from engine.runtime.daemon_host import DaemonHostMixin
+from infrastructure.persistence.database.write_dispatch import (
+    allow_direct_sqlite_writes,
+    sqlite_writes_bypass_queue,
+)
+from interfaces.api.v1.analyst.foreshadow_ledger import _run_sync
+from interfaces.api.v1.audit.macro_refactor import scan_breakpoints
+
+
+class _RecoveryDb:
+    def __init__(self):
+        self.conn = sqlite3.connect(":memory:")
+        self.conn.row_factory = sqlite3.Row
+        self.conn.executescript(
+            """
+            CREATE TABLE novels (
+                id TEXT PRIMARY KEY,
+                current_stage TEXT DEFAULT 'writing',
+                autopilot_status TEXT DEFAULT 'running'
+            );
+            CREATE TABLE chapters (
+                id TEXT PRIMARY KEY,
+                novel_id TEXT NOT NULL,
+                number INTEGER NOT NULL,
+                status TEXT DEFAULT 'draft',
+                content TEXT DEFAULT '',
+                outline TEXT DEFAULT '',
+                word_count INTEGER DEFAULT 0,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(novel_id, number)
+            );
+            CREATE TABLE story_nodes (
+                id TEXT PRIMARY KEY,
+                novel_id TEXT NOT NULL,
+                number INTEGER NOT NULL,
+                node_type TEXT NOT NULL,
+                outline TEXT DEFAULT '',
+                metadata TEXT DEFAULT '{}',
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE ai_invocation_sessions (
+                id TEXT PRIMARY KEY,
+                operation TEXT,
+                status TEXT,
+                context_json TEXT DEFAULT '{}',
+                metadata_json TEXT DEFAULT '{}',
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE variable_values (
+                id TEXT PRIMARY KEY,
+                variable_key TEXT NOT NULL,
+                scope_level TEXT NOT NULL DEFAULT 'global',
+                scope_key TEXT NOT NULL DEFAULT 'global',
+                value_json TEXT NOT NULL,
+                value_hash TEXT NOT NULL DEFAULT '',
+                version_number INTEGER NOT NULL DEFAULT 1,
+                is_current INTEGER NOT NULL DEFAULT 1,
+                source_session_id TEXT NOT NULL DEFAULT '',
+                source_attempt_id TEXT NOT NULL DEFAULT '',
+                source_trace_id TEXT NOT NULL DEFAULT '',
+                source_node_key TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                metadata_json TEXT NOT NULL DEFAULT '{}'
+            );
+            """
+        )
+
+    def execute(self, sql, params=()):
+        return self.conn.execute(sql, params)
+
+    def fetch_one(self, sql, params=()):
+        row = self.conn.execute(sql, params).fetchone()
+        return dict(row) if row else None
+
+    def fetch_all(self, sql, params=()):
+        return [dict(row) for row in self.conn.execute(sql, params).fetchall()]
+
+    def commit(self):
+        self.conn.commit()
+
+
+def test_daemon_tick_does_not_wipe_draft_chapter_in_writing():
+    db = _RecoveryDb()
+    db.execute(
+        "INSERT INTO novels (id, current_stage, autopilot_status) VALUES ('n1', 'writing', 'running')"
+    )
+    db.execute(
+        "INSERT INTO chapters (id, novel_id, number, status, content) VALUES ('c1', 'n1', 1, 'draft', '手工精修草稿')"
+    )
+    novel = SimpleNamespace(
+        novel_id=SimpleNamespace(value="n1"),
+        current_stage=SimpleNamespace(value="writing"),
+        autopilot_status=SimpleNamespace(value="running"),
+    )
+
+    policy = AutopilotRecoveryPolicy(db, story_pipeline_writing_enabled=True)
+    tick_decision = policy.decide_on_daemon_tick(novel)
+    assert tick_decision.discard_transient_generation is False
+
+    start_decision = policy.decide_on_start("n1")
+    assert start_decision.discard_transient_generation is True
+
+
+def test_interrupted_audit_review_maps_to_auditing():
+    db = _RecoveryDb()
+    db.execute(
+        "INSERT INTO novels (id, current_stage, autopilot_status) VALUES ('n1', 'paused_for_review', 'stopped')"
+    )
+    db.execute(
+        """
+        INSERT INTO ai_invocation_sessions (id, operation, status, context_json, metadata_json)
+        VALUES ('s1', 'autopilot.chapter.audit', 'completed', '{"novel_id":"n1"}', '{}')
+        """
+    )
+    decision = AutopilotRecoveryPolicy(db).decide_on_start("n1")
+    assert decision.next_stage == "auditing"
+
+
+def test_merge_status_does_not_revert_terminal_stopped_or_error():
+    host = object.__new__(DaemonHostMixin)
+    host._read_autopilot_status_ephemeral = lambda _id: AutopilotStatus.RUNNING
+
+    novel_stopped = SimpleNamespace(novel_id=SimpleNamespace(value="n1"), autopilot_status=AutopilotStatus.STOPPED)
+    host._merge_autopilot_status_from_db(novel_stopped)
+    assert novel_stopped.autopilot_status == AutopilotStatus.STOPPED
+
+    novel_error = SimpleNamespace(novel_id=SimpleNamespace(value="n1"), autopilot_status=AutopilotStatus.ERROR)
+    host._merge_autopilot_status_from_db(novel_error)
+    assert novel_error.autopilot_status == AutopilotStatus.ERROR
+
+    host._read_autopilot_status_ephemeral = lambda _id: AutopilotStatus.STOPPED
+    novel_running = SimpleNamespace(novel_id=SimpleNamespace(value="n1"), autopilot_status=AutopilotStatus.RUNNING)
+    host._merge_autopilot_status_from_db(novel_running)
+    assert novel_running.autopilot_status == AutopilotStatus.STOPPED
+
+
+@pytest.mark.asyncio
+async def test_story_structure_create_node_is_idempotent():
+    class _MemRepo:
+        def __init__(self):
+            self.nodes = []
+
+        async def get_by_novel(self, novel_id):
+            return [n for n in self.nodes if n.novel_id == novel_id]
+
+        async def save(self, node):
+            self.nodes.append(node)
+            return node
+
+        async def update(self, node):
+            for i, n in enumerate(self.nodes):
+                if n.id == node.id:
+                    self.nodes[i] = node
+                    break
+            return node
+
+    repo = _MemRepo()
+    svc = StoryStructureService(repo)
+    vol1 = await svc.create_node("n1", "volume", 1, "第一卷", parent_id=None, description="旧")
+    vol1_again = await svc.create_node("n1", "volume", 1, "第一卷·修订", parent_id=None, description="新")
+    vol2 = await svc.create_node("n1", "volume", 2, "第二卷", parent_id=None)
+
+    assert vol1["id"] == vol1_again["id"]
+    assert vol1_again["title"] == "第一卷·修订"
+    assert vol2["order_index"] == 1
+    assert len(repo.nodes) == 2
+
+
+def test_truncate_t0_slots_zeroes_slots_after_cutoff():
+    slots = {
+        "a": ContextSlot(name="a", tier=PriorityTier.T0_CRITICAL, content="1234", tokens=60),
+        "b": ContextSlot(name="b", tier=PriorityTier.T0_CRITICAL, content="5678", tokens=60),
+        "c": ContextSlot(name="c", tier=PriorityTier.T0_CRITICAL, content="9012", tokens=60),
+    }
+    used = truncate_t0_slots(slots, 100, chars_per_token_zh=1.0)
+    assert used == 100
+    assert slots["b"].tokens == 40
+    assert slots["c"].content == ""
+    assert slots["c"].tokens == 0
+
+
+def test_variable_projection_handles_legacy_shapes_and_skips_empty_headings():
+    assert _worldbuilding_context({"content": "世界规则正文"}) == "世界规则正文"
+    assert _worldbuilding_context({"core_rules": {"power_system": ""}}) == ""
+    assert _locations_brief({"list": "雾港、旧钟楼"}) == "雾港、旧钟楼"
+    assert _characters_brief(["林烬", {"name": "沈夜", "role": "主角"}]) == "- 林烬\n- 沈夜: 主角"
+    assert "声线" not in _character_card({"name": "甲", "voice_profile": {"tone": ""}})
+
+
+def test_sqlite_writes_bypass_queue_is_context_local(monkeypatch):
+    from infrastructure.persistence.database import write_dispatch
+
+    monkeypatch.setattr(
+        write_dispatch.SQLiteWriteEnvironmentSettings,
+        "from_env",
+        classmethod(lambda cls: SimpleNamespace(direct_writes=False)),
+    )
+    other_thread_seen = []
+
+    def _worker():
+        other_thread_seen.append(allow_direct_sqlite_writes())
+
+    with sqlite_writes_bypass_queue():
+        assert allow_direct_sqlite_writes() is True
+        t = threading.Thread(target=_worker)
+        t.start()
+        t.join()
+
+    assert other_thread_seen == [False]
+    assert allow_direct_sqlite_writes() is False
+
+
+def test_query_service_reports_real_max_auto_chapters():
+    state = NovelState(
+        novel_id="n1",
+        title="书",
+        autopilot_status="running",
+        current_stage="writing",
+        current_act=1,
+        current_chapter_in_act=1,
+        current_beat_index=0,
+        current_auto_chapters=0,
+        target_chapters=50,
+        target_words_per_chapter=2500,
+        consecutive_error_count=0,
+        last_chapter_tension=0.0,
+        auto_approve_mode=True,
+        needs_review=False,
+        max_auto_chapters=3,
+    )
+
+    class _FakeShared:
+        def get_novel_state(self, _id):
+            return state
+
+        def get_raw_state(self, _id):
+            return {"max_auto_chapters": 5, "target_chapters": 50}
+
+        def get_chapters(self, _id):
+            return []
+
+        def is_daemon_alive(self):
+            return True
+
+        def get_daemon_heartbeat(self):
+            return time.time()
+
+    qs = QueryService(_FakeShared())
+    assert qs.get_novel_status("n1").max_auto_chapters == 3
+    assert qs._build_status_from_raw("n1", {"max_auto_chapters": 5, "target_chapters": 50}).max_auto_chapters == 5
+
+
+@pytest.mark.asyncio
+async def test_scan_breakpoints_accepts_optional_trait():
+    res = await scan_breakpoints("n1", trait=None, conflict_tags=None, scanner=None)
+    assert res == []
+
+
+@pytest.mark.asyncio
+async def test_foreshadow_run_sync_maps_timeout_to_503():
+    def _slow():
+        time.sleep(0.2)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _run_sync(_slow, timeout=0.02)
+    assert exc_info.value.status_code == 503
+
+
+def test_cliche_scanner_deduplicates_overlapping_spans():
+    from application.audit.services.cliche_scanner import ClicheScanner
+
+    scanner = ClicheScanner(use_enhanced=True)
+    text = "他嘴角勾起一笑，如同闪电一般掠过，生理性泪水滑落，眼中闪过一丝寒意。"
+    hits = scanner.scan_cliches(text)
+
+    for i in range(len(hits)):
+        for j in range(i + 1, len(hits)):
+            assert hits[j].start >= hits[i].end, f"Overlapping hits: {hits[i]} vs {hits[j]}"
+    assert any("嘴角" in h.text for h in hits)
+    assert any("如同" in h.text for h in hits)
+    assert any("生理性" in h.text for h in hits)
+
+
+def test_anti_ai_thresholds_match_0_100_scale():
+    from application.audit.services.anti_ai_audit import AntiAIAuditor
+    from application.audit.services.anti_ai_metrics import AntiAIMetricsService
+
+    auditor = AntiAIAuditor()
+    clean = "他推开旧木门，把账册压在黑铁镇纸下，灯芯噼啪响了一声。" * 60
+    mild_dashes = clean + "——" * 3
+    slopped = (
+        "他嘴角勾起一笑，眼神冰冷，倒吸一口凉气，如同闪电一般冲出。"
+        "声音比冰更冰冷，不容置疑，生理性泪水滑落。"
+    ) * 5
+
+    r_clean = auditor.scan_chapter("1", clean)
+    r_mild = auditor.scan_chapter("2", mild_dashes)
+    r_slop = auditor.scan_chapter("3", slopped)
+
+    assert r_clean.metrics.overall_assessment == "纯净"
+    assert r_mild.metrics.overall_assessment in ("纯净", "轻微")
+    assert r_slop.metrics.overall_assessment == "严重"
+
+    metrics_svc = AntiAIMetricsService()
+    snap = metrics_svc.compute_snapshot("2", 2, mild_dashes, r_mild.hits)
+    assert snap.assessment == r_mild.metrics.overall_assessment
+
+
+@pytest.mark.asyncio
+async def test_val_cliche_node_runs_real_scanner():
+    from application.engine.dag.nodes.validation_nodes import AntiAINode
+
+    node = AntiAINode()
+    slop = "他眼中闪过一丝寒意，嘴角勾起一笑，倒吸一口凉气，如同闪电一般冲出。" * 4
+    res = await node.execute({"content": slop}, {})
+    assert res.status.value == "success"
+    assert res.outputs["severity_score"] > 0.0
+    assert len(res.outputs["hits"]) > 0
+
+
+def test_estimate_tokens_does_not_double_weight_ratios():
+    from application.engine.services.context_budget_allocator import ContextBudgetAllocator
+
+    alloc = ContextBudgetAllocator()
+    mixed = "林" * 500 + "a" * 500
+    expected = int(500 / 1.5 + 500 / 4.0 + 0.5)
+    assert alloc.estimate_tokens(mixed) == expected
+
+
+def test_estimate_total_chapters_prefers_novel_target_over_chapter_count_heuristic():
+    from application.engine.services.context_lifecycle import estimate_total_chapters
+
+    class _StructRepo:
+        def get_by_novel_sync(self, _novel_id):
+            return [
+                SimpleNamespace(
+                    node_type=SimpleNamespace(value="chapter"),
+                    chapter_end=None,
+                    suggested_chapter_count=None,
+                    number=3,
+                )
+            ]
+
+    class _NovelRepo:
+        def get_by_id(self, _novel_id):
+            return SimpleNamespace(target_chapters=100)
+
+    assert estimate_total_chapters(_StructRepo(), "n1", novel_repository=_NovelRepo()) == 100
+    assert estimate_total_chapters(_StructRepo(), "n1") == 13
+
+
+@pytest.mark.asyncio
+async def test_foreshadow_ledger_preserves_resolve_window_and_importance():
+    from domain.novel.entities.foreshadowing_registry import ForeshadowingRegistry
+    from domain.novel.value_objects.foreshadowing import (
+        Foreshadowing,
+        ForeshadowingStatus,
+        ImportanceLevel,
+    )
+    from domain.novel.value_objects.novel_id import NovelId
+    from interfaces.api.v1.analyst.foreshadow_ledger import list_subtext_entries
+
+    reg = ForeshadowingRegistry(id="r1", novel_id=NovelId("n1"))
+    reg.register(
+        Foreshadowing(
+            id="f1",
+            planted_in_chapter=1,
+            description="碎木牌伏笔",
+            importance=ImportanceLevel.CRITICAL,
+            status=ForeshadowingStatus.PLANTED,
+            suggested_resolve_chapter=7,
+        )
+    )
+
+    class _FakeRepo:
+        def get_by_novel_id(self, _nid):
+            return reg
+
+    res = await list_subtext_entries("n1", status=None, repo=_FakeRepo())
+    assert len(res) == 1
+    assert res[0].suggested_resolve_chapter == 7
+    assert res[0].resolve_chapter_window == 6
+    assert res[0].importance == "critical"

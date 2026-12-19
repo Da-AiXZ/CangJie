@@ -90,7 +90,14 @@ export async function apply(ctx: Context, config: LcmToolsConfig = {}): Promise<
       if (event.type === 'user/message' && event.data.source.kind === 'cangjie-ledger') {
         const section = event.data.source.form === 'snapshot' ? event.data.source.sections[0] : undefined
         const match = section?.text.match(/novel_id="([^"]+)"\s+version="(\d+)"/)
-        const novelId = match?.[1] ?? state.boundNovelId
+        const rawNovelId = match?.[1]
+        const novelId = rawNovelId !== undefined
+          ? rawNovelId
+              .replace(/&quot;/g, '"')
+              .replace(/&lt;/g, '<')
+              .replace(/&gt;/g, '>')
+              .replace(/&amp;/g, '&')
+          : state.boundNovelId
         const version = match?.[2] !== undefined ? Number(match[2]) : state.injectedLedgerVersion
         return { boundNovelId: novelId, injectedLedgerVersion: version, lastSeq: event.seq }
       }
@@ -285,7 +292,9 @@ export async function apply(ctx: Context, config: LcmToolsConfig = {}): Promise<
         const args = rawArgs as { novel_id: string; novel_title?: string }
         const sessionId = exec.agent?.session.id
         if (sessionId === undefined) throw new Error('ledger_bind_novel requires an active agent session')
-        const binding = store.bindSessionNovel(sessionId, args.novel_id.trim(), args.novel_title)
+        const cleanNovelId = args.novel_id.trim()
+        if (!cleanNovelId) throw new Error('ledger_bind_novel: novel_id must not be empty')
+        const binding = store.bindSessionNovel(sessionId, cleanNovelId, args.novel_title)
         const ledger = store.queryLedger(binding.novelId)
         return asJson({ binding, ledger })
       },
@@ -376,12 +385,13 @@ export async function apply(ctx: Context, config: LcmToolsConfig = {}): Promise<
         if (novelId === undefined) {
           throw new Error('ledger_update_stage: no novel_id provided or bound to this session; call ledger_bind_novel first')
         }
+        const existingBoard = store.getSpecBoard(novelId)
         const ledger = store.updateSpecBoard({
           novelId,
           currentStage: args.current_stage,
-          locked: args.locked ?? [],
-          pending: args.pending ?? [],
-          rejected: args.rejected ?? [],
+          locked: args.locked ?? existingBoard?.locked ?? [],
+          pending: args.pending ?? existingBoard?.pending ?? [],
+          rejected: args.rejected ?? existingBoard?.rejected ?? [],
         })
         return asJson({ updated: true, spec_board: ledger.specBoard, ledger })
       },

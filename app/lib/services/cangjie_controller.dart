@@ -97,9 +97,19 @@ class CangjieController extends ChangeNotifier {
     _initControllerAsync();
   }
 
+  bool _disposed = false;
+
+  @override
+  void notifyListeners() {
+    if (_disposed) return;
+    super.notifyListeners();
+  }
+
   Future<void> _initControllerAsync() async {
     await _loadPersistedSettings();
+    if (_disposed) return;
     await _loadPersistedNovels();
+    if (_disposed) return;
     if (liveGateway != null) {
       unawaited(_bootLiveRuntime());
     }
@@ -169,19 +179,24 @@ class CangjieController extends ChangeNotifier {
 
   // Streaming & live runtime control
   int _streamToken = 0;
-  Timer? _streamTimer;
   Timer? _streamFlushTimer;
   Timer? _runtimePollTimer;
+  Timer? _settingsSyncDebounce;
+  bool _isPolling = false;
+  int _refreshSeq = 0;
+  final Set<String> _committingPlanIds = {};
   StreamSubscription<({String eventId, List<AskQuestionItem> questions})>?
       _askSub;
   StreamSubscription<String>? _askCancelSub;
   StreamSubscription<Map<String, dynamic>>? _autopilotSseSub;
   String? _activeAskEventId;
+  String? activeAskConvId;
   String? _sseNovelId;
   int _idSeq = 0;
 
   RuntimeStatus runtimeStatus = RuntimeStatus.unavailable();
   List<String> runtimeLogs = const [];
+  bool? batteryOptimizationIgnored;
   bool _initialBackendSyncDone = false;
 
   _NovelWorkspaceState _workspaceFor(String novelId) =>
@@ -308,16 +323,29 @@ class CangjieController extends ChangeNotifier {
   }
 
   PlanCardAttachment? get latestPlanCard {
+    for (var i = activeConversation.messages.length - 1; i >= 0; i--) {
+      final pc = activeConversation.messages[i].planCard;
+      if (pc != null) return pc;
+    }
     final n = activeNovel;
     for (final c in n.conversations) {
+      if (c.id == activeConvId) continue;
       for (var i = c.messages.length - 1; i >= 0; i--) {
         final pc = c.messages[i].planCard;
         if (pc != null) return pc;
       }
     }
-    for (var i = activeConversation.messages.length - 1; i >= 0; i--) {
-      final pc = activeConversation.messages[i].planCard;
-      if (pc != null) return pc;
+    return null;
+  }
+
+  PlanCardAttachment? findPlanCardById(String planId) {
+    for (final n in novels) {
+      for (final c in n.conversations) {
+        for (var i = c.messages.length - 1; i >= 0; i--) {
+          final pc = c.messages[i].planCard;
+          if (pc != null && pc.planId == planId) return pc;
+        }
+      }
     }
     return null;
   }
@@ -328,11 +356,15 @@ class CangjieController extends ChangeNotifier {
       showToast('PlotPilot 本地引擎尚未就绪，请等待 PRoot 启动后再试');
       return;
     }
-    if (card.committed || committingPlanId == card.planId) return;
+    if (card.committed || _committingPlanIds.contains(card.planId)) return;
+    _committingPlanIds.add(card.planId);
     committingPlanId = card.planId;
     notifyListeners();
     try {
-      final res = await lg.plotpilot.commitBlueprintPlan(card.draftJson);
+      final res = await lg.plotpilot.commitBlueprintPlan(
+        card.draftJson,
+        autoApprove: !routing.preWriteReviewGate,
+      );
       card.committed = true;
       card.committedAt = DateTime.now().toIso8601String();
       card.preSnapshotId = res['pre_snapshot_id']?.toString();
@@ -359,12 +391,15 @@ class CangjieController extends ChangeNotifier {
       }
 
       unawaited(_persistNovels());
-      await _refreshPlotPilotState();
-      showToast('蓝图终稿已一键写入 PlotPilot（含自动快照）');
+      if (card.novelId == activeNovelId) {
+        await _refreshPlotPilotState();
+      }
+      showToast('蓝图终稿已写入 PlotPilot（含自动快照）');
     } catch (e) {
       showToast('蓝图入库失败：$e');
     } finally {
-      committingPlanId = null;
+      _committingPlanIds.remove(card.planId);
+      committingPlanId = _committingPlanIds.isEmpty ? null : _committingPlanIds.last;
       notifyListeners();
     }
   }
@@ -398,6 +433,12 @@ class CangjieController extends ChangeNotifier {
     leftDrawerOpen = false;
     rightDrawerOpen = true;
     notifyListeners();
+    if (liveGateway != null && runtimeStatus.plotpilotReady) {
+      unawaited(_refreshPlotPilotState());
+      if (heartbeat.state == EngineRunState.running) {
+        _subscribeAutopilotSse();
+      }
+    }
   }
 
   void closeDrawers() {
@@ -473,8 +514,28 @@ class CangjieController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _dismissAskStateForSwitch() {
+    askCardVisible = false;
+    askCardCollapsed = false;
+    activeAskConvId = null;
+    final pendingEventId = _activeAskEventId;
+    _activeAskEventId = null;
+    if (pendingEventId != null && liveGateway != null) {
+      unawaited(liveGateway!.cancelAskEvent(pendingEventId));
+    }
+  }
+
+  void _cancelSseIfDifferentNovel(String nextNovelId) {
+    if (_sseNovelId != null && _sseNovelId != nextNovelId) {
+      _autopilotSseSub?.cancel();
+      _autopilotSseSub = null;
+      _sseNovelId = null;
+    }
+  }
+
   void selectConversation(String convId, {int dir = 1}) {
     _cancelActiveStream();
+    if (activeConvId != convId) _dismissAskStateForSwitch();
     final prevNovelId = activeNovelId;
     _convSwapDir = dir;
     activeConvId = convId;
@@ -494,17 +555,14 @@ class CangjieController extends ChangeNotifier {
     if (prevNovelId != activeNovelId &&
         liveGateway != null &&
         runtimeStatus.plotpilotReady) {
-      if (_sseNovelId != null && _sseNovelId != activeNovelId) {
-        _autopilotSseSub?.cancel();
-        _autopilotSseSub = null;
-        _sseNovelId = null;
-      }
+      _cancelSseIfDifferentNovel(activeNovelId);
       unawaited(_refreshPlotPilotState());
     }
   }
 
   void createNewConversation({String? novelId}) {
     _cancelActiveStream();
+    _dismissAskStateForSwitch();
     final prevNovelId = activeNovelId;
     final targetNovel = novelId != null
         ? novels.firstWhere((n) => n.id == novelId, orElse: () => activeNovel)
@@ -531,6 +589,7 @@ class CangjieController extends ChangeNotifier {
     if (prevNovelId != activeNovelId &&
         liveGateway != null &&
         runtimeStatus.plotpilotReady) {
+      _cancelSseIfDifferentNovel(activeNovelId);
       unawaited(_refreshPlotPilotState());
     }
     showToast('已新建对话');
@@ -540,6 +599,7 @@ class CangjieController extends ChangeNotifier {
     final clean = title.trim();
     if (clean.isEmpty) return;
     _cancelActiveStream();
+    _dismissAskStateForSwitch();
     final now = DateTime.now().millisecondsSinceEpoch;
     final seq = ++_idSeq;
     final pid = 'p_${now}_$seq';
@@ -573,6 +633,7 @@ class CangjieController extends ChangeNotifier {
     );
     novels.insert(0, proj);
     _workspaces[pid] = _NovelWorkspaceState();
+    _cancelSseIfDifferentNovel(pid);
     activeNovelId = pid;
     activeConvId = cid;
     novelModalOpen = false;
@@ -592,6 +653,85 @@ class CangjieController extends ChangeNotifier {
       }());
     }
     showToast('已创建《$clean》');
+  }
+
+  Future<void> deleteNovel(String novelId) async {
+    final idx = novels.indexWhere((n) => n.id == novelId);
+    if (idx < 0) return;
+    final target = novels[idx];
+    final deletingActive = activeNovelId == novelId;
+    if (deletingActive) {
+      _cancelActiveStream();
+      _dismissAskStateForSwitch();
+      _cancelSseIfDifferentNovel('__deleting__');
+    }
+    final lg = liveGateway;
+    if (lg != null) {
+      for (final conv in target.conversations) {
+        lg.releaseConversationSession(conv.id);
+      }
+      if (runtimeStatus.plotpilotReady) {
+        try {
+          await lg.deleteNovel(novelId);
+        } catch (_) {
+          // Best-effort remote cleanup if novel wasn't yet committed to PlotPilot
+        }
+      }
+    }
+    novels.removeAt(idx);
+    _workspaces.remove(novelId);
+    if (novels.isEmpty) {
+      novels.add(NovelProject(
+        id: 'default',
+        title: '未命名小说',
+        subtitle: '设定筹备中',
+        genre: '网文连载',
+        gradientStart: const Color(0xFF3F4B5E),
+        gradientEnd: const Color(0xFF1A2029),
+        expanded: true,
+        conversations: [
+          ConversationThread(id: 'c_default', novelId: 'default', title: '新对话'),
+        ],
+      ));
+      _workspaces['default'] = _NovelWorkspaceState();
+    }
+    if (deletingActive || !novels.any((n) => n.id == activeNovelId)) {
+      activeNovelId = novels.first.id;
+      activeConvId = novels.first.conversations.first.id;
+      contentRevision++;
+      unawaited(_refreshPlotPilotState());
+    }
+    await _persistNovels();
+    showToast('已删除小说「${target.title}」');
+    notifyListeners();
+  }
+
+  Future<void> deleteConversation(String novelId, String convId) async {
+    final projIdx = novels.indexWhere((n) => n.id == novelId);
+    if (projIdx < 0) return;
+    final proj = novels[projIdx];
+    final cIdx = proj.conversations.indexWhere((cv) => cv.id == convId);
+    if (cIdx < 0) return;
+    final deletingActive = activeConvId == convId;
+    if (deletingActive) {
+      _cancelActiveStream();
+      _dismissAskStateForSwitch();
+    }
+    liveGateway?.releaseConversationSession(convId);
+    proj.conversations.removeAt(cIdx);
+    if (proj.conversations.isEmpty) {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final cid = 'c_${now}_${++_idSeq}';
+      proj.conversations.add(ConversationThread(id: cid, novelId: novelId, title: '新对话'));
+    }
+    if (deletingActive) {
+      activeNovelId = novelId;
+      activeConvId = proj.conversations.first.id;
+      contentRevision++;
+    }
+    await _persistNovels();
+    showToast('已删除对话');
+    notifyListeners();
   }
 
   // ===================================================================
@@ -617,6 +757,12 @@ class CangjieController extends ChangeNotifier {
 
   void openAskCard(List<AskQuestionItem> items) {
     dismissKeyboardFocus();
+    final prevEventId = _activeAskEventId;
+    _activeAskEventId = null;
+    if (prevEventId != null && liveGateway != null) {
+      unawaited(liveGateway!.cancelAskEvent(prevEventId));
+    }
+    activeAskConvId = activeConvId;
     askQuestions = items;
     askIndex = 0;
     askCardVisible = true;
@@ -628,6 +774,7 @@ class CangjieController extends ChangeNotifier {
     dismissKeyboardFocus();
     askCardVisible = false;
     askCardCollapsed = false;
+    activeAskConvId = null;
     final pendingEventId = _activeAskEventId;
     _activeAskEventId = null;
     notifyListeners();
@@ -640,15 +787,17 @@ class CangjieController extends ChangeNotifier {
     final conv = activeConversation;
     final convId = activeConvId;
     final wasActive = isSending ||
-        (conv.messages.isNotEmpty && conv.messages.last.isTyping);
+        (conv.messages.isNotEmpty && conv.messages.last.isTyping) ||
+        askCardVisible;
     if (!wasActive) return;
 
     _cancelActiveStream();
-    if (_activeAskEventId != null && liveGateway != null) {
-      final evId = _activeAskEventId!;
-      _activeAskEventId = null;
-      askCardVisible = false;
-      askCardCollapsed = false;
+    final evId = _activeAskEventId;
+    _activeAskEventId = null;
+    askCardVisible = false;
+    askCardCollapsed = false;
+    activeAskConvId = null;
+    if (evId != null && liveGateway != null) {
       unawaited(liveGateway!.cancelAskEvent(evId));
     }
     if (conv.messages.isNotEmpty &&
@@ -693,10 +842,12 @@ class CangjieController extends ChangeNotifier {
       final flatBlocks = [for (final s in finishedSegs) ...s.blocks];
       conv.messages[conv.messages.length - 1] = ChatMessage(
         id: last.id,
+        requestId: last.requestId,
         role: MessageRole.assistant,
         traces: flatTraces,
         blocks: flatBlocks,
         segments: finishedSegs,
+        planCard: last.planCard,
         isTyping: false,
         streamedChars: 999999,
       );
@@ -741,22 +892,40 @@ class CangjieController extends ChangeNotifier {
       }
     }
     final answeredCount = askQuestions.where((q) => q.selectedKey != null).length;
+    final snapshotQuestions = List<AskQuestionItem>.of(askQuestions);
+    final pendingEventId = _activeAskEventId;
+    final askConvSnapshot = activeAskConvId;
     askCardVisible = false;
     askCardCollapsed = false;
-    final pendingEventId = _activeAskEventId;
+    activeAskConvId = null;
     _activeAskEventId = null;
     notifyListeners();
+    if (pendingEventId != null && liveGateway != null) {
+      showToast(
+        answeredCount > 0 ? '已提交 $answeredCount 个回答' : '已跳过全部提问，继续执行',
+      );
+      unawaited(() async {
+        try {
+          await liveGateway!.answerAskEvent(
+            eventId: pendingEventId,
+            answered: snapshotQuestions,
+          );
+        } catch (e) {
+          if (_disposed) return;
+          _activeAskEventId = pendingEventId;
+          activeAskConvId = askConvSnapshot ?? activeConvId;
+          askQuestions = snapshotQuestions;
+          askCardVisible = true;
+          askCardCollapsed = false;
+          showToast('提交回答失败：$e');
+          notifyListeners();
+        }
+      }());
+      return;
+    }
     showToast(
       answeredCount > 0 ? '已提交 $answeredCount 个回答' : '已跳过全部提问，继续执行',
     );
-    if (pendingEventId != null && liveGateway != null) {
-      unawaited(
-        liveGateway!
-            .answerAskEvent(eventId: pendingEventId, answered: List.of(askQuestions))
-            .catchError((e) => showToast('提交回答失败：$e')),
-      );
-      return;
-    }
     final answered = askQuestions.where((q) => q.selectedKey != null).toList();
     if (answered.isNotEmpty) {
       final summary = answered.map((q) {
@@ -832,7 +1001,6 @@ class CangjieController extends ChangeNotifier {
 
   void _cancelActiveStream() {
     _streamToken++;
-    _streamTimer?.cancel();
     _streamFlushTimer?.cancel();
     _streamFlushTimer = null;
     isSending = false;
@@ -844,13 +1012,14 @@ class CangjieController extends ChangeNotifier {
 
     final conv = activeConversation;
     if (conv.messages.isEmpty && conv.title == '新对话' && text.isNotEmpty) {
-      conv.title = text.length > 16 ? '${text.substring(0, 16)}…' : text;
+      final chars = text.characters;
+      conv.title = chars.length > 16 ? '${chars.take(16)}…' : text;
     }
 
     final reqId = DshClient.generateRequestId();
     final refsSnapshot = List<RefAttachment>.from(pendingRefs);
     final userMsg = ChatMessage(
-      id: 'u_${DateTime.now().millisecondsSinceEpoch}',
+      id: 'u_${DateTime.now().millisecondsSinceEpoch}_${++_idSeq}',
       requestId: reqId,
       role: MessageRole.user,
       plainText: text.isEmpty ? '请帮我处理引用的内容' : text,
@@ -894,7 +1063,7 @@ class CangjieController extends ChangeNotifier {
     String requestId,
   ) async {
     final lg = liveGateway!;
-    final aiId = 'a_${DateTime.now().millisecondsSinceEpoch}';
+    final aiId = 'a_${DateTime.now().millisecondsSinceEpoch}_${++_idSeq}';
     final segments = <_LiveSegmentState>[_LiveSegmentState()];
     final askToolIds = <String>{};
     var activeStepId = 'step_1';
@@ -960,7 +1129,9 @@ class CangjieController extends ChangeNotifier {
             );
             seg.lastParsedLen = seg.answerBuf.length;
           }
-          blocks = seg.cachedBlocks;
+          blocks = seg.fallbackBlocks.isEmpty
+              ? seg.cachedBlocks
+              : [...seg.cachedBlocks, ...seg.fallbackBlocks];
         } else {
           blocks = seg.fallbackBlocks;
         }
@@ -1017,6 +1188,7 @@ class CangjieController extends ChangeNotifier {
         providers: providers,
         selectedModel: routing.chatModel,
         thinkingIntensity: routing.thinkingIntensity,
+        fullRouting: routing,
         requestId: requestId,
       )) {
         if (token != _streamToken) break;
@@ -1191,8 +1363,10 @@ class CangjieController extends ChangeNotifier {
                 kind: TraceKind.tool,
                 title: old.title,
                 excerpt: old.excerpt,
+                thinkContent: old.thinkContent,
                 toolInput: old.toolInput,
                 toolOutput: ev.toolOutput ?? '已完成',
+                completedTasks: old.completedTasks,
                 isOpen: old.isOpen,
                 isStreaming: false,
               );
@@ -1224,12 +1398,26 @@ class CangjieController extends ChangeNotifier {
               try {
                 final decoded = jsonDecode(ev.toolOutput!);
                 if (decoded is Map && decoded['committed'] == true) {
-                  final existing = latestPlanCard;
-                  if (existing != null) {
-                    existing.committed = true;
-                    existing.committedAt = DateTime.now().toIso8601String();
-                    existing.preSnapshotId =
+                  final planHash = decoded['plan_hash']?.toString() ?? '';
+                  final planId = decoded['plan_id']?.toString() ?? '';
+                  PlanCardAttachment? target;
+                  if (planId.isNotEmpty) target = findPlanCardById(planId);
+                  if (target == null && planHash.isNotEmpty) {
+                    for (var i = conv.messages.length - 1; i >= 0; i--) {
+                      final pc = conv.messages[i].planCard;
+                      if (pc != null && pc.planHash == planHash) {
+                        target = pc;
+                        break;
+                      }
+                    }
+                  }
+                  target ??= currentPlanCard;
+                  if (target != null) {
+                    target.committed = true;
+                    target.committedAt = DateTime.now().toIso8601String();
+                    target.preSnapshotId =
                         decoded['pre_snapshot_id']?.toString();
+                    unawaited(_persistNovels());
                   }
                 }
               } catch (_) {}
@@ -1281,6 +1469,7 @@ class CangjieController extends ChangeNotifier {
         rebuildAiMessage(typing: false, immediate: true);
       }
     } catch (e) {
+      if (token != _streamToken) return;
       segments.last.fallbackBlocks = [
         AnswerBlock.paragraph('调用本地 dsh 失败：$e'),
       ];
@@ -1331,39 +1520,63 @@ class CangjieController extends ChangeNotifier {
       ws.heartbeat.state = EngineRunState.idle;
       ws.heartbeat.stageLabel = '已暂停';
       ws.heartbeat.latestLog = '已请求暂停 PlotPilot 自动推进。';
-      unawaited(lg.plotpilot.stopAutopilot(targetNovel.id).catchError((_) {}));
+      unawaited(lg.plotpilot.stopAutopilot(targetNovel.id).catchError((e) {
+        showToast('暂停引擎失败：$e');
+      }));
       showToast('已暂停引擎推进');
     } else {
-      ws.heartbeat.state = EngineRunState.running;
-      ws.heartbeat.stageLabel = '推进中';
-      ws.heartbeat.currentStepIndex = 1;
-      ws.heartbeat.currentStepLabel = '1/10 · 准备章节上下文';
-      ws.heartbeat.latestLog =
-          '正在执行第 ${ws.heartbeat.activeChapterNumber} 章推进…';
-      ws.autopilotLogs.insert(
-        0,
-        '[${_nowTime()}] 启动自动推进 · 第 ${ws.heartbeat.activeChapterNumber} 章',
-      );
-      unawaited(() async {
-        try {
-          await lg.ensureNovelExists(targetNovel);
-          await lg.plotpilot.updateAutoApproveMode(
-            targetNovel.id,
-            !routing.preWriteReviewGate,
-          );
-          await lg.plotpilot.startAutopilot(targetNovel.id);
-          _subscribeAutopilotSse();
-        } catch (e) {
-          ws.heartbeat.state = EngineRunState.error;
-          ws.heartbeat.stageLabel = '启动失败';
-          ws.heartbeat.latestLog = 'PlotPilot 启动失败：$e';
-          showToast('PlotPilot 启动失败：$e');
-          notifyListeners();
-        }
-      }());
-      showToast('已启动 PlotPilot 推进');
+      _startAutopilotRun(targetChapterNumber: ws.heartbeat.activeChapterNumber);
     }
     notifyListeners();
+  }
+
+  void startAutopilotForChapter(int chapterNumber) {
+    final lg = liveGateway;
+    if (lg == null || !runtimeStatus.plotpilotReady) {
+      showToast('PlotPilot 本地引擎尚未就绪，请等待 PRoot 启动后再试');
+      return;
+    }
+    if (_ws.heartbeat.state == EngineRunState.running) {
+      showToast('PlotPilot 正在推进中（当前第 ${_ws.heartbeat.activeChapterNumber} 章），请等待完成或先暂停');
+      return;
+    }
+    _startAutopilotRun(targetChapterNumber: chapterNumber);
+    notifyListeners();
+  }
+
+  void _startAutopilotRun({required int targetChapterNumber}) {
+    final lg = liveGateway!;
+    final ws = _ws;
+    final targetNovel = activeNovel;
+    ws.heartbeat.state = EngineRunState.running;
+    ws.heartbeat.stageLabel = '推进中';
+    ws.heartbeat.activeChapterNumber = targetChapterNumber;
+    ws.heartbeat.currentStepIndex = 1;
+    ws.heartbeat.currentStepLabel = '1/10 · 准备章节上下文';
+    ws.heartbeat.latestLog = '正在执行第 $targetChapterNumber 章推进…';
+    ws.autopilotLogs.insert(
+      0,
+      '[${_nowTime()}] 启动自动推进 · 第 $targetChapterNumber 章',
+    );
+    unawaited(() async {
+      try {
+        await lg.ensureNovelExists(targetNovel);
+        await lg.plotpilot.updateAutoApproveMode(
+          targetNovel.id,
+          !routing.preWriteReviewGate,
+        );
+        await lg.plotpilot.startAutopilot(targetNovel.id);
+        _subscribeAutopilotSse();
+      } catch (e) {
+        if (_disposed) return;
+        ws.heartbeat.state = EngineRunState.error;
+        ws.heartbeat.stageLabel = '启动失败';
+        ws.heartbeat.latestLog = 'PlotPilot 启动失败：$e';
+        showToast('PlotPilot 启动失败：$e');
+        notifyListeners();
+      }
+    }());
+    showToast('已启动 PlotPilot 推进');
   }
 
   void resumeFromReview() {
@@ -1373,6 +1586,9 @@ class CangjieController extends ChangeNotifier {
       return;
     }
     final ws = _ws;
+    final prevState = ws.heartbeat.state;
+    final prevStage = ws.heartbeat.stageLabel;
+    final resolvedIds = <AgentInboxItem>[];
     ws.heartbeat.state = EngineRunState.running;
     ws.heartbeat.stageLabel = '推进中';
     ws.heartbeat.latestLog = '正在提交审阅结果并继续管线…';
@@ -1381,7 +1597,10 @@ class CangjieController extends ChangeNotifier {
       '[${_nowTime()}] 审阅放行/采纳 · 第 ${ws.heartbeat.activeChapterNumber} 章',
     );
     for (final item in ws.inboxItems) {
-      if (item.severity == InboxSeverity.review) item.resolved = true;
+      if (item.severity == InboxSeverity.review && !item.resolved) {
+        item.resolved = true;
+        resolvedIds.add(item);
+      }
     }
     final targetId = activeNovelId;
     unawaited(() async {
@@ -1403,17 +1622,25 @@ class CangjieController extends ChangeNotifier {
             await lg.plotpilot.acceptAndCommitAiInvocation(sid);
           }
         }
-        await lg.plotpilot
-            .updateAutoApproveMode(targetId, !routing.preWriteReviewGate)
-            .catchError((_) {});
-        await lg.plotpilot.resumeAutopilot(targetId).catchError((_) {});
+        await lg.plotpilot.updateAutoApproveMode(
+          targetId,
+          !routing.preWriteReviewGate,
+        );
+        await lg.plotpilot.resumeAutopilot(targetId);
         ws.heartbeat.reviewSessionId = '';
         ws.heartbeat.reviewInvocationStatus = '';
         ws.heartbeat.reviewOperation = '';
         _subscribeAutopilotSse();
         await _refreshPlotPilotState();
       } catch (e) {
+        if (_disposed) return;
+        ws.heartbeat.state = prevState;
+        ws.heartbeat.stageLabel = prevStage;
+        for (final item in resolvedIds) {
+          item.resolved = false;
+        }
         showToast('PlotPilot 放行失败：$e');
+        notifyListeners();
       }
     }());
     notifyListeners();
@@ -1436,32 +1663,28 @@ class CangjieController extends ChangeNotifier {
     final lg = liveGateway;
     if (lg == null || !runtimeStatus.plotpilotReady) return;
     final targetId = activeNovelId;
-    final st = await lg.plotpilot.getAutopilotStatus(targetId);
-    final sid = (st['active_invocation_session_id'] ??
-            _ws.heartbeat.reviewSessionId)
-        .toString()
-        .trim();
-    if (sid.isEmpty) {
-      showToast('当前没有待驳回的 AI 会话');
-      return;
+    try {
+      final st = await lg.plotpilot.getAutopilotStatus(targetId);
+      final sid = (st['active_invocation_session_id'] ??
+              _ws.heartbeat.reviewSessionId)
+          .toString()
+          .trim();
+      if (sid.isEmpty) {
+        showToast('当前没有待驳回的 AI 会话');
+        return;
+      }
+      await lg.plotpilot.rejectAiInvocation(sid);
+      await lg.plotpilot.stopAutopilot(targetId).catchError((_) {});
+      await _refreshPlotPilotState();
+      showToast('已驳回本次 AI 产出');
+    } catch (e) {
+      showToast('驳回失败：$e');
     }
-    await lg.plotpilot.rejectAiInvocation(sid);
-    await lg.plotpilot.stopAutopilot(targetId).catchError((_) {});
-    await _refreshPlotPilotState();
-    showToast('已驳回本次 AI 产出');
   }
 
   void togglePreWriteReviewGate(bool value) {
     routing.preWriteReviewGate = value;
     _persistSettings();
-    final lg = liveGateway;
-    if (lg != null && runtimeStatus.plotpilotReady) {
-      unawaited(
-        lg.plotpilot
-            .updateAutoApproveMode(activeNovelId, !value)
-            .catchError((_) {}),
-      );
-    }
     notifyListeners();
     showToast(value ? '已开启章前 AI 审阅闸门' : '已关闭章前 AI 审阅闸门');
   }
@@ -1535,19 +1758,24 @@ class CangjieController extends ChangeNotifier {
     final ws = _ws;
     final idx = ws.chapters.indexWhere((c) => c.number == chapterNumber);
     if (idx == -1) return;
+    final trimmed = newBody.trim();
     ws.chapters[idx].bodyText = newBody;
-    ws.autopilotLogs.insert(
-      0,
-      '[${_nowTime()}] PUT /chapters/$chapterNumber 已写回 PlotPilot',
-    );
+    ws.chapters[idx].wordCount = trimmed.runes.length;
     final lg = liveGateway;
     if (lg != null && runtimeStatus.plotpilotReady) {
       final targetId = activeNovelId;
-      unawaited(
-        lg.plotpilot
-            .updateChapterContent(targetId, chapterNumber, newBody)
-            .catchError((e) => showToast('写回失败：$e')),
-      );
+      unawaited(() async {
+        try {
+          await lg.plotpilot.updateChapterContent(targetId, chapterNumber, newBody);
+          ws.autopilotLogs.insert(
+            0,
+            '[${_nowTime()}] PUT /chapters/$chapterNumber 已写回 PlotPilot',
+          );
+          notifyListeners();
+        } catch (e) {
+          showToast('写回失败：$e');
+        }
+      }());
     }
     notifyListeners();
     showToast('已保存章节内容');
@@ -1911,18 +2139,7 @@ class CangjieController extends ChangeNotifier {
   }
 
   Future<void> _persistSettings() async {
-    unawaited(gateway.syncSettings(providers: providers, routing: routing));
-    final lg = liveGateway;
-    if (lg != null) {
-      lg.invalidateSettingsSync();
-      if (runtimeStatus.plotpilotReady || runtimeStatus.dshReady) {
-        await lg.syncSettings(
-          providers: providers,
-          routing: routing,
-          activeNovelId: activeNovelId,
-        );
-      }
-    }
+    // Write local SharedPreferences immediately so UI/disk never lag behind network calls.
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(
@@ -1959,6 +2176,26 @@ class CangjieController extends ChangeNotifier {
         }),
       );
     } catch (_) {}
+
+    if (_disposed) return;
+    unawaited(gateway.syncSettings(providers: providers, routing: routing));
+    final lg = liveGateway;
+    if (lg != null) {
+      lg.invalidateSettingsSync();
+      _settingsSyncDebounce?.cancel();
+      _settingsSyncDebounce = Timer(const Duration(milliseconds: 400), () {
+        if (_disposed) return;
+        if (runtimeStatus.plotpilotReady || runtimeStatus.dshReady) {
+          unawaited(
+            lg.syncSettings(
+              providers: providers,
+              routing: routing,
+              activeNovelId: activeNovelId,
+            ),
+          );
+        }
+      });
+    }
   }
 
   // ===================================================================
@@ -1968,8 +2205,14 @@ class CangjieController extends ChangeNotifier {
     final lg = liveGateway;
     if (lg == null) return;
     _askSub ??= lg.incomingAsks.listen((askEv) {
+      if (_disposed) return;
+      final prevEventId = _activeAskEventId;
+      if (prevEventId != null && prevEventId != askEv.eventId) {
+        unawaited(lg.cancelAskEvent(prevEventId));
+      }
       dismissKeyboardFocus();
       _activeAskEventId = askEv.eventId;
+      activeAskConvId = activeConvId;
       askQuestions = askEv.questions;
       askIndex = 0;
       askCardVisible = true;
@@ -1977,8 +2220,10 @@ class CangjieController extends ChangeNotifier {
       notifyListeners();
     });
     _askCancelSub ??= lg.incomingAskCancels.listen((canceledId) {
+      if (_disposed) return;
       if (_activeAskEventId == canceledId) {
         _activeAskEventId = null;
+        activeAskConvId = null;
         askCardVisible = false;
         askCardCollapsed = false;
         notifyListeners();
@@ -1986,8 +2231,10 @@ class CangjieController extends ChangeNotifier {
     });
     try {
       runtimeStatus = await lg.ensureStarted();
+      if (_disposed) return;
       notifyListeners();
     } catch (_) {}
+    if (_disposed) return;
     _runtimePollTimer?.cancel();
     _runtimePollTimer = Timer.periodic(const Duration(milliseconds: 1200), (_) {
       unawaited(_pollRuntimeTick());
@@ -1999,7 +2246,8 @@ class CangjieController extends ChangeNotifier {
 
   Future<void> _pollRuntimeTick() async {
     final lg = liveGateway;
-    if (lg == null) return;
+    if (lg == null || _disposed || _isPolling) return;
+    _isPolling = true;
     try {
       final wasReady = runtimeStatus.ready && _initialBackendSyncDone;
       if (wasReady) {
@@ -2008,9 +2256,22 @@ class CangjieController extends ChangeNotifier {
         // and skip copying runtime logs on every tick until Logs dialog opens.
         if (_readyPollCounter % 5 != 0) return;
       }
-      runtimeStatus = await lg.getRuntimeStatus();
+      final prevStatus = runtimeStatus;
+      final nextStatus = await lg.getRuntimeStatus();
+      runtimeStatus = nextStatus;
+      var changed = prevStatus.phase != nextStatus.phase ||
+          prevStatus.ready != nextStatus.ready ||
+          prevStatus.plotpilotReady != nextStatus.plotpilotReady ||
+          prevStatus.dshReady != nextStatus.dshReady ||
+          prevStatus.message != nextStatus.message ||
+          prevStatus.progress != nextStatus.progress ||
+          prevStatus.lastError != nextStatus.lastError;
       if (!runtimeStatus.ready) {
-        runtimeLogs = await lg.getRuntimeLogs();
+        final nextLogs = await lg.getRuntimeLogs();
+        if (nextLogs.length != runtimeLogs.length) {
+          runtimeLogs = nextLogs;
+          changed = true;
+        }
       }
       if (runtimeStatus.dshReady) {
         await lg.ensureDshConnected();
@@ -2018,7 +2279,6 @@ class CangjieController extends ChangeNotifier {
       if ((runtimeStatus.plotpilotReady || runtimeStatus.dshReady) &&
           !_initialBackendSyncDone &&
           runtimeStatus.ready) {
-        _initialBackendSyncDone = true;
         await lg.syncSettings(
           providers: providers,
           routing: routing,
@@ -2041,15 +2301,22 @@ class CangjieController extends ChangeNotifier {
         }
         await _syncNovelsFromPlotPilot();
         await _refreshPlotPilotState();
+        _initialBackendSyncDone = true;
+        changed = true;
         unawaited(_warmupActiveSession());
       }
       if (runtimeStatus.ready &&
+          rightDrawerOpen &&
           heartbeat.state != EngineRunState.running &&
           (_readyPollCounter % 10 == 0)) {
         await _refreshPlotPilotState();
       }
-      notifyListeners();
-    } catch (_) {}
+      if (changed) notifyListeners();
+    } catch (_) {
+      // retry cleanly on next poll tick
+    } finally {
+      _isPolling = false;
+    }
   }
 
   Future<void> _warmupActiveSession() async {
@@ -2118,24 +2385,72 @@ class CangjieController extends ChangeNotifier {
     if (lg == null) return;
     runtimeStatus = await lg.getRuntimeStatus();
     runtimeLogs = await lg.getRuntimeLogs();
+    batteryOptimizationIgnored = await lg.isIgnoringBatteryOptimizations();
+    notifyListeners();
+  }
+
+  Future<void> requestIgnoreBatteryOptimizations() async {
+    final lg = liveGateway;
+    if (lg == null) return;
+    final ok = await lg.requestIgnoreBatteryOptimizations();
+    if (!ok) {
+      showToast('无法打开电池优化设置，请在系统设置中手动关闭限制');
+      return;
+    }
+    batteryOptimizationIgnored = await lg.isIgnoringBatteryOptimizations();
+    notifyListeners();
+  }
+
+  Future<void> stopLocalRuntime() async {
+    final lg = liveGateway;
+    if (lg == null) return;
+    await lg.stopRuntime();
+    runtimeStatus = await lg.getRuntimeStatus();
+    showToast('已请求停止本地双核引擎');
     notifyListeners();
   }
 
   Future<void> restartLocalRuntime() async {
     final lg = liveGateway;
     if (lg == null) return;
+    final modeLabel = runtimeStatus.launchMode == 'tawcroot' ? 'tawcroot' : 'PRoot';
     _initialBackendSyncDone = false;
     await lg.restartRuntime();
-    showToast('正在重启本地 PRoot 双核引擎…');
+    showToast('正在重启本地 $modeLabel 双核引擎…');
     await refreshRuntimeLogs();
+  }
+
+  /// Called when the app returns to foreground (AppLifecycleState.resumed).
+  /// Probes runtime health, non-destructively reconnects DSH WebSocket, and
+  /// refreshes PlotPilot state without aborting any active turn or stream.
+  Future<void> onAppResumed() async {
+    final lg = liveGateway;
+    if (lg == null || _disposed) return;
+    try {
+      final st = await lg.getRuntimeStatus();
+      if (_disposed) return;
+      runtimeStatus = st;
+      batteryOptimizationIgnored = await lg.isIgnoringBatteryOptimizations();
+      if (st.dshReady) {
+        try {
+          await lg.ensureDshConnected();
+        } catch (_) {}
+      }
+      if (st.plotpilotReady && !_isPolling) {
+        await _refreshPlotPilotState();
+      }
+      if (!_disposed) notifyListeners();
+    } catch (_) {}
   }
 
   Future<void> _refreshPlotPilotState() async {
     final lg = liveGateway;
-    if (lg == null || !runtimeStatus.plotpilotReady) return;
+    if (lg == null || !runtimeStatus.plotpilotReady || _disposed) return;
     final targetNovelId = activeNovelId;
+    final seq = ++_refreshSeq;
     try {
       final snap = await lg.fetchNovelSnapshot(targetNovelId);
+      if (_disposed || seq != _refreshSeq) return;
       final ws = _workspaceFor(targetNovelId);
       ws.heartbeat.plotPilotCacheHitRate = snap.plotPilotCacheHitRate;
       ws.chapters
@@ -2182,11 +2497,12 @@ class CangjieController extends ChangeNotifier {
       } else if (snap.autopilotStatus == 'running') {
         ws.heartbeat.state = EngineRunState.running;
         ws.heartbeat.stageLabel = '推进中';
+        if (targetNovelId == activeNovelId) _subscribeAutopilotSse();
       } else {
         ws.heartbeat.state = EngineRunState.idle;
         ws.heartbeat.stageLabel = '空闲';
       }
-      notifyListeners();
+      if (targetNovelId == activeNovelId) notifyListeners();
     } catch (_) {
       // Novel may not exist on PlotPilot until synced
     }
@@ -2194,39 +2510,63 @@ class CangjieController extends ChangeNotifier {
 
   void _subscribeAutopilotSse() {
     final lg = liveGateway;
-    if (lg == null) return;
+    if (lg == null || _disposed) return;
     final targetNovelId = activeNovelId;
     if (_sseNovelId == targetNovelId && _autopilotSseSub != null) return;
     _autopilotSseSub?.cancel();
     _sseNovelId = targetNovelId;
-    _autopilotSseSub =
-        lg.plotpilot.subscribeAutopilotStream(targetNovelId).listen((ev) {
-      final ws = _workspaceFor(targetNovelId);
-      final msg = ev['message']?.toString() ?? ev['chunk']?.toString();
-      if (msg != null && msg.isNotEmpty) {
-        ws.heartbeat.latestLog = msg;
-        ws.autopilotLogs.insert(0, '[${_nowTime()}] $msg');
-        if (ws.autopilotLogs.length > 150) ws.autopilotLogs.removeLast();
-      }
-      if (ev['step_index'] is num) {
-        ws.heartbeat.currentStepIndex = (ev['step_index'] as num).toInt();
-      }
-      if (ev['step_name'] is String) {
-        ws.heartbeat.currentStepLabel =
-            '${ws.heartbeat.currentStepIndex}/${ws.heartbeat.totalSteps} · ${ev['step_name']}';
-      }
-      if (ev['type'] == 'paused_for_review' ||
-          ev['status'] == 'paused_for_review') {
-        ws.heartbeat.state = EngineRunState.pausedForReview;
-        ws.heartbeat.stageLabel = '等待审阅确认';
-        if (targetNovelId == activeNovelId) unawaited(_refreshPlotPilotState());
-      } else if (ev['type'] == 'completed' || ev['status'] == 'idle') {
-        ws.heartbeat.state = EngineRunState.idle;
-        ws.heartbeat.stageLabel = '空闲 · 已更新';
-        if (targetNovelId == activeNovelId) unawaited(_refreshPlotPilotState());
-      }
-      notifyListeners();
-    });
+    StreamSubscription<Map<String, dynamic>>? sub;
+    sub = lg.plotpilot.subscribeAutopilotStream(targetNovelId).listen(
+      (ev) {
+        if (_disposed) return;
+        final ws = _workspaceFor(targetNovelId);
+        if (ev['type'] == 'stream_error') {
+          if (identical(_autopilotSseSub, sub)) {
+            _autopilotSseSub = null;
+            _sseNovelId = null;
+          }
+          if (targetNovelId == activeNovelId) unawaited(_refreshPlotPilotState());
+          return;
+        }
+        final msg = ev['message']?.toString() ?? ev['chunk']?.toString();
+        if (msg != null && msg.isNotEmpty) {
+          ws.heartbeat.latestLog = msg;
+          ws.autopilotLogs.insert(0, '[${_nowTime()}] $msg');
+          if (ws.autopilotLogs.length > 150) ws.autopilotLogs.removeLast();
+        }
+        if (ev['step_index'] is num) {
+          ws.heartbeat.currentStepIndex = (ev['step_index'] as num).toInt();
+        }
+        if (ev['step_name'] is String) {
+          ws.heartbeat.currentStepLabel =
+              '${ws.heartbeat.currentStepIndex}/${ws.heartbeat.totalSteps} · ${ev['step_name']}';
+        }
+        if (ev['type'] == 'paused_for_review' ||
+            ev['status'] == 'paused_for_review') {
+          ws.heartbeat.state = EngineRunState.pausedForReview;
+          ws.heartbeat.stageLabel = '等待审阅确认';
+          if (targetNovelId == activeNovelId) unawaited(_refreshPlotPilotState());
+        } else if (ev['type'] == 'completed' || ev['status'] == 'idle') {
+          ws.heartbeat.state = EngineRunState.idle;
+          ws.heartbeat.stageLabel = '空闲 · 已更新';
+          if (targetNovelId == activeNovelId) unawaited(_refreshPlotPilotState());
+        }
+        if (targetNovelId == activeNovelId) notifyListeners();
+      },
+      onError: (_) {
+        if (identical(_autopilotSseSub, sub)) {
+          _autopilotSseSub = null;
+          _sseNovelId = null;
+        }
+      },
+      onDone: () {
+        if (identical(_autopilotSseSub, sub)) {
+          _autopilotSseSub = null;
+          _sseNovelId = null;
+        }
+      },
+    );
+    _autopilotSseSub = sub;
   }
 
   String _nowTime() {
@@ -2286,10 +2626,11 @@ class CangjieController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     _toastTimer?.cancel();
-    _streamTimer?.cancel();
     _streamFlushTimer?.cancel();
     _runtimePollTimer?.cancel();
+    _settingsSyncDebounce?.cancel();
     _askSub?.cancel();
     _askCancelSub?.cancel();
     _autopilotSseSub?.cancel();

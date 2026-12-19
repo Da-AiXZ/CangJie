@@ -67,8 +67,12 @@ Widget buildAssignAiButton({
 }) {
   return SpringTap(
     onTap: () {
+      if (controller.isSending) {
+        controller.showToast('当前回复仍在生成中，请等待完成或先停止后再发送');
+        return;
+      }
       controller.addReference(ref, closeRight: true);
-      Navigator.of(context).pop();
+      Navigator.of(context).popUntil((route) => route.isFirst);
       controller.sendMessage(prompt);
     },
     pressedScale: 0.97,

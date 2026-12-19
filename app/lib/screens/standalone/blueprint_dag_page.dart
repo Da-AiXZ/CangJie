@@ -214,36 +214,68 @@ class BlueprintDagPage extends StatelessWidget {
     CangjieController c,
     ChapterItem ch,
   ) {
-    final hintCtrl = TextEditingController(text: ch.generationHint);
     showDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('第 ${ch.number} 章生成约束 (Hint)'),
-        content: TextField(
-          controller: hintCtrl,
-          maxLines: 4,
-          decoration: const InputDecoration(
-            hintText: '输入直接注入 PlotPilot 上下文的硬约束…',
-          ),
+      builder: (_) => _EditHintDialog(controller: c, chapter: ch),
+    );
+  }
+}
+
+class _EditHintDialog extends StatefulWidget {
+  final CangjieController controller;
+  final ChapterItem chapter;
+
+  const _EditHintDialog({required this.controller, required this.chapter});
+
+  @override
+  State<_EditHintDialog> createState() => _EditHintDialogState();
+}
+
+class _EditHintDialogState extends State<_EditHintDialog> {
+  late final TextEditingController _hintCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _hintCtrl = TextEditingController(text: widget.chapter.generationHint);
+  }
+
+  @override
+  void dispose() {
+    _hintCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ch = widget.chapter;
+    return AlertDialog(
+      scrollable: true,
+      title: Text('第 ${ch.number} 章生成约束 (Hint)'),
+      content: TextField(
+        controller: _hintCtrl,
+        maxLines: 4,
+        decoration: const InputDecoration(
+          hintText: '输入直接注入 PlotPilot 上下文的硬约束…',
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          ElevatedButton(
-            onPressed: () {
-              c.updateChapterConstraint(
-                chapterNumber: ch.number,
-                hint: hintCtrl.text.trim(),
-                beats: ch.microBeats,
-              );
-              Navigator.pop(ctx);
-            },
-            child: const Text('保存约束'),
-          ),
-        ],
       ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        ElevatedButton(
+          onPressed: () {
+            widget.controller.updateChapterConstraint(
+              chapterNumber: ch.number,
+              hint: _hintCtrl.text.trim(),
+              beats: ch.microBeats,
+            );
+            Navigator.pop(context);
+          },
+          child: const Text('保存约束'),
+        ),
+      ],
     );
   }
 }

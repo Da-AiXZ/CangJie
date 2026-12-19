@@ -1057,19 +1057,19 @@ class SqliteVariableHubRepository:
         clean_value = sanitize_variable_value(write.key, write.value)
         value_json = _json_dumps(clean_value)
         value_hash = _json_dumps({"value": clean_value})
-        existing = self._db.fetch_one(
-            """
-            SELECT version_number
-            FROM variable_values
-            WHERE variable_key = ? AND scope_level = ? AND scope_key = ?
-            ORDER BY version_number DESC
-            LIMIT 1
-            """,
-            (write.key, scope_level, scope_key),
-        )
-        version = int(existing["version_number"] or 0) + 1 if existing else 1
         value_id = _new_id("var_value")
         with sqlite_writes_bypass_queue(), self._db.transaction() as conn:
+            existing = conn.execute(
+                """
+                SELECT version_number
+                FROM variable_values
+                WHERE variable_key = ? AND scope_level = ? AND scope_key = ?
+                ORDER BY version_number DESC
+                LIMIT 1
+                """,
+                (write.key, scope_level, scope_key),
+            ).fetchone()
+            version = int(existing["version_number"] or 0) + 1 if existing else 1
             conn.execute(
                 """
                 INSERT INTO variable_definitions (

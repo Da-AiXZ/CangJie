@@ -1,4 +1,5 @@
 import 'dart:math';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import '../models/cangjie_models.dart';
 import '../services/cangjie_controller.dart';
@@ -944,7 +945,9 @@ class _SettingsPageState extends State<_SettingsPage> {
         16,
         2,
         16,
-        26 + MediaQuery.paddingOf(context).bottom,
+        26 +
+            MediaQuery.paddingOf(context).bottom +
+            MediaQuery.viewInsetsOf(context).bottom,
       ),
       children: [
         const Padding(
@@ -1060,6 +1063,39 @@ class _SettingsPageState extends State<_SettingsPage> {
             'PlotPilot (:8005): ${st.plotpilotReady ? "在线" : "启动中"}  ·  dsh (:3080): ${st.dshReady ? "在线" : "启动中"}\n${st.message}',
             style: const TextStyle(fontSize: 11.5, height: 1.5, color: CangjieColors.t2),
           ),
+          if (c.batteryOptimizationIgnored == false) ...[
+            const SizedBox(height: 8),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              decoration: BoxDecoration(
+                color: const Color(0xFFFFF8E8),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: const Color(0xFFF0D79E)),
+              ),
+              child: Row(
+                children: [
+                  const Expanded(
+                    child: Text(
+                      '未豁免电池优化，息屏可能中断后台引擎',
+                      style: TextStyle(fontSize: 11, color: Color(0xFF8A5E14)),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  GestureDetector(
+                    onTap: c.requestIgnoreBatteryOptimizations,
+                    child: const Text(
+                      '去豁免',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: Color(0xFF8A5E14),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
           const SizedBox(height: 10),
           Row(
             children: [
@@ -1068,6 +1104,9 @@ class _SettingsPageState extends State<_SettingsPage> {
                   onPressed: () async {
                     await c.refreshRuntimeLogs();
                     if (!context.mounted) return;
+                    final logText = c.runtimeLogs.isEmpty
+                        ? ''
+                        : c.runtimeLogs.reversed.take(120).toList().reversed.join('\n');
                     showDialog(
                       context: context,
                       builder: (ctx) => AlertDialog(
@@ -1078,15 +1117,21 @@ class _SettingsPageState extends State<_SettingsPage> {
                           width: double.maxFinite,
                           height: 320,
                           child: SingleChildScrollView(
-                            child: Text(
-                              c.runtimeLogs.isEmpty
-                                  ? '暂无日志'
-                                  : c.runtimeLogs.reversed.take(80).toList().reversed.join('\n'),
+                            child: SelectableText(
+                              logText.isEmpty ? '暂无日志' : logText,
                               style: const TextStyle(fontFamily: 'monospace', fontSize: 11),
                             ),
                           ),
                         ),
                         actions: [
+                          if (logText.isNotEmpty)
+                            TextButton(
+                              onPressed: () async {
+                                await Clipboard.setData(ClipboardData(text: logText));
+                                c.showToast('已复制运行日志');
+                              },
+                              child: const Text('复制'),
+                            ),
                           TextButton(
                             onPressed: () => Navigator.pop(ctx),
                             child: const Text('关闭'),
@@ -1095,14 +1140,21 @@ class _SettingsPageState extends State<_SettingsPage> {
                       ),
                     );
                   },
-                  child: const Text('查看日志', style: TextStyle(fontSize: 12)),
+                  child: const Text('日志', style: TextStyle(fontSize: 12)),
                 ),
               ),
               const SizedBox(width: 8),
               Expanded(
                 child: OutlinedButton(
                   onPressed: c.restartLocalRuntime,
-                  child: const Text('重启双核', style: TextStyle(fontSize: 12)),
+                  child: const Text('重启', style: TextStyle(fontSize: 12)),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: OutlinedButton(
+                  onPressed: c.stopLocalRuntime,
+                  child: const Text('停止', style: TextStyle(fontSize: 12)),
                 ),
               ),
             ],
@@ -1305,6 +1357,7 @@ class _SettingsPageState extends State<_SettingsPage> {
   Widget _buildModelSpecRow(ProviderConfig prov, int idx) {
     final m = prov.models[idx];
     return Container(
+      key: ObjectKey(m),
       margin: const EdgeInsets.only(top: 6),
       decoration: BoxDecoration(
         color: const Color(0xFFFBFBFC),

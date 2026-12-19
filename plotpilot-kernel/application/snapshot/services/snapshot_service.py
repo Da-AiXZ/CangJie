@@ -103,26 +103,28 @@ class SnapshotService:
                 created_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
-        self.db.execute(sql, (
-            snapshot_id,
-            novel_id,
-            parent_snapshot_id,
-            branch_name,
-            trigger_type,
-            name,
-            description,
-            json.dumps(chapter_pointers),
-            json.dumps(bible_state),
-            json.dumps(foreshadow_state),
-            engine_story_state,
-            engine_character_masks,
-            engine_emotion_ledger,
-            engine_active_foreshadows,
-            engine_outline,
-            engine_recent_summary,
-            datetime.now(timezone.utc).isoformat()
-        ))
-        self.db.get_connection().commit()
+        from infrastructure.persistence.database.write_dispatch import sqlite_writes_bypass_queue
+        with sqlite_writes_bypass_queue():
+            self.db.execute(sql, (
+                snapshot_id,
+                novel_id,
+                parent_snapshot_id,
+                branch_name,
+                trigger_type,
+                name,
+                description,
+                json.dumps(chapter_pointers),
+                json.dumps(bible_state),
+                json.dumps(foreshadow_state),
+                engine_story_state,
+                engine_character_masks,
+                engine_emotion_ledger,
+                engine_active_foreshadows,
+                engine_outline,
+                engine_recent_summary,
+                datetime.now(timezone.utc).isoformat()
+            ))
+            self.db.get_connection().commit()
 
         logger.info(f"[Snapshot] 创建快照：{name} ({trigger_type})")
         return snapshot_id

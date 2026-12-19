@@ -235,7 +235,9 @@ class PlanBlueprintPage extends StatelessWidget {
         children: [
           Row(
             children: [
-              StateChipBadge.done('红队审计 $criticStatus'),
+              criticStatus.toUpperCase() == 'PASS'
+                  ? StateChipBadge.done('红队审计 $criticStatus')
+                  : StateChipBadge.warn('红队审计 $criticStatus'),
               const SizedBox(width: 8),
               if (card.committed) StateChipBadge.done('已批准入库'),
               const Spacer(),

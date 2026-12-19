@@ -95,17 +95,26 @@ class LiveCangjieGateway {
 
   final Map<String, String> _sessionByConv = {};
   final Map<String, Future<String>> _creatingSessionByConv = {};
+  final Map<String, int> _sessionEpochByConv = {};
   final Map<String, String> _selectedModelByConv = {};
   final Map<String, _PersistentFollow> _followsBySession = {};
   final Set<String> _ensuredWorkspaces = {};
   bool _eventsSubscribed = false;
   bool _hasSyncedDshSettings = false;
+  String? _connectedDshToken;
   Future<void>? _inFlightSync;
+  bool _syncDirty = false;
+  ({
+    List<ProviderConfig> providers,
+    RoleModelRouting routing,
+    String? activeNovelId,
+  })? _pendingSyncArgs;
   String? lastSyncError;
   StreamSubscription<Map<String, dynamic>>? _eventsSub;
   final Map<String, List<AskQuestionItem>> _pendingAskQuestions = {};
   final Set<String> _pendingApprovalEventIds = {};
   void Function(String convId, String sessionId)? onSessionBound;
+  bool _disposed = false;
 
   final StreamController<({String eventId, List<AskQuestionItem> questions})>
       _askStream = StreamController.broadcast();
@@ -124,19 +133,21 @@ class LiveCangjieGateway {
   Stream<String> get incomingAskCancels => _askCancelStream.stream;
 
   void dispose() {
+    _disposed = true;
     for (final follow in _followsBySession.values) {
       follow.close();
     }
     _followsBySession.clear();
     _eventsSub?.cancel();
-    _askStream.close();
-    _askCancelStream.close();
+    if (!_askStream.isClosed) _askStream.close();
+    if (!_askCancelStream.isClosed) _askCancelStream.close();
     dsh.dispose();
     plotpilot.dispose();
   }
 
   /// Close any cached persistent follow stream for [convId].
   void releaseConversationSession(String convId) {
+    _sessionEpochByConv[convId] = (_sessionEpochByConv[convId] ?? 0) + 1;
     final sid = _sessionByConv.remove(convId);
     _selectedModelByConv.remove(convId);
     if (sid != null) {
@@ -180,15 +191,54 @@ class LiveCangjieGateway {
   Future<RuntimeStatus> ensureStarted() => runtime.ensureStarted();
   Future<RuntimeStatus> getRuntimeStatus() => runtime.getStatus();
   Future<List<String>> getRuntimeLogs() => runtime.getLogs();
-  Future<void> restartRuntime() => runtime.restartRuntime();
+  Future<void> restartRuntime() {
+    _connectedDshToken = null;
+    _hasSyncedDshSettings = false;
+    for (final f in _followsBySession.values) {
+      f.close();
+    }
+    _followsBySession.clear();
+    dsh.resetConnection();
+    return runtime.restartRuntime();
+  }
+  Future<void> stopRuntime() {
+    _connectedDshToken = null;
+    _hasSyncedDshSettings = false;
+    for (final f in _followsBySession.values) {
+      f.close();
+    }
+    _followsBySession.clear();
+    dsh.resetConnection();
+    return runtime.stopRuntime();
+  }
+  Future<void> deleteNovel(String novelId) => plotpilot.deleteNovel(novelId);
+  Future<bool?> isIgnoringBatteryOptimizations() =>
+      runtime.isIgnoringBatteryOptimizations();
+  Future<bool> requestIgnoreBatteryOptimizations() =>
+      runtime.requestIgnoreBatteryOptimizations();
   Future<String?> recognizeSpeech() => runtime.startSpeechRecognition();
 
   Future<bool> ensureDshConnected() async {
-    if (!dsh.isConnected) {
-      final st = await runtime.getStatus();
-      final token = st.dshToken;
-      if (!st.dshReady || token == null || token.isEmpty) return false;
+    final st = await runtime.getStatus();
+    final token = st.dshToken;
+    final hasLiveToken = st.dshReady && token != null && token.isNotEmpty;
+    if (dsh.isConnected) {
+      if (hasLiveToken && _connectedDshToken != null && _connectedDshToken != token) {
+        for (final f in _followsBySession.values) {
+          f.close();
+        }
+        _followsBySession.clear();
+        dsh.resetConnection();
+        _hasSyncedDshSettings = false;
+        await dsh.connect(token);
+        _connectedDshToken = token;
+      } else if (hasLiveToken && _connectedDshToken == null) {
+        _connectedDshToken = token;
+      }
+    } else {
+      if (!hasLiveToken) return false;
       await dsh.connect(token);
+      _connectedDshToken = token;
     }
     if (!_eventsSubscribed) {
       _eventsSubscribed = true;
@@ -198,14 +248,14 @@ class LiveCangjieGateway {
   }
 
   void _handleMuxEvent(Map<String, dynamic> msg) {
-    if (msg['_stream'] != r'$events') return;
+    if (_disposed || msg['_stream'] != r'$events') return;
     final msgType = msg['type'];
     if (msgType == 'cancel') {
       final eventId = msg['eventId'] as String?;
       if (eventId != null) {
         _pendingAskQuestions.remove(eventId);
         _pendingApprovalEventIds.remove(eventId);
-        _askCancelStream.add(eventId);
+        if (!_askCancelStream.isClosed) _askCancelStream.add(eventId);
       }
       return;
     }
@@ -219,7 +269,17 @@ class LiveCangjieGateway {
       final parsed = parseAskQuestions(req);
       if (parsed.isNotEmpty) {
         _pendingAskQuestions[eventId] = parsed;
-        _askStream.add((eventId: eventId, questions: parsed));
+        if (!_askStream.isClosed) {
+          _askStream.add((eventId: eventId, questions: parsed));
+        }
+      } else {
+        unawaited(
+          dsh.rejectRemoteEvent(
+            eventId: eventId,
+            code: 'INVALID_QUESTIONS',
+            message: 'Client could not parse question payload',
+          ).catchError((_) {}),
+        );
       }
     } else if (evName == 'approval/request') {
       final toolName = (req['toolName'] as String?) ?? '工具调用';
@@ -240,7 +300,9 @@ class LiveCangjieGateway {
       );
       _pendingApprovalEventIds.add(eventId);
       _pendingAskQuestions[eventId] = [item];
-      _askStream.add((eventId: eventId, questions: [item]));
+      if (!_askStream.isClosed) {
+        _askStream.add((eventId: eventId, questions: [item]));
+      }
     }
   }
 
@@ -283,11 +345,12 @@ class LiveCangjieGateway {
     required String eventId,
     required List<AskQuestionItem> answered,
   }) async {
-    if (_pendingApprovalEventIds.remove(eventId)) {
+    if (_pendingApprovalEventIds.contains(eventId)) {
       final choice = answered.firstOrNull?.selectedKey == 'A'
           ? 'allowed-once'
           : 'rejected';
       await dsh.answerRemoteEvent(eventId: eventId, answerValue: choice);
+      _pendingApprovalEventIds.remove(eventId);
       _pendingAskQuestions.remove(eventId);
       return;
     }
@@ -353,11 +416,28 @@ class LiveCangjieGateway {
     required RoleModelRouting routing,
     String? activeNovelId,
   }) {
-    final run = _syncSettingsImpl(
-      providers: providers,
+    _pendingSyncArgs = (
+      providers: List<ProviderConfig>.from(providers),
       routing: routing,
       activeNovelId: activeNovelId,
     );
+    if (_inFlightSync != null) {
+      _syncDirty = true;
+      return _inFlightSync!;
+    }
+    Future<void> runLoop() async {
+      do {
+        _syncDirty = false;
+        final args = _pendingSyncArgs!;
+        await _syncSettingsImpl(
+          providers: args.providers,
+          routing: args.routing,
+          activeNovelId: args.activeNovelId,
+        );
+      } while (_syncDirty && !_disposed);
+    }
+
+    final run = runLoop();
     _inFlightSync = run;
     return run.whenComplete(() {
       if (identical(_inFlightSync, run)) {
@@ -413,11 +493,18 @@ class LiveCangjieGateway {
         await dsh.setCredential(keyRef, key);
 
         if (prov.id == 'deepseek') {
-          // `llm-deepseek` requires DeepSeek's Anthropic Messages endpoint.
+          // Only configure `llm-deepseek` (Anthropic Messages endpoint) when using DeepSeek official
+          // host or an explicit `/anthropic` endpoint; never send custom OpenAI proxy keys to DeepSeek.
+          final rawUrl = prov.baseUrl.trim();
+          final lowUrl = rawUrl.toLowerCase();
+          final useOfficialAnthropic = rawUrl.isEmpty ||
+              lowUrl.contains('api.deepseek.com') ||
+              lowUrl.contains('/anthropic');
           final deepseekDir = dir
               .where((row) => row['provider'] == 'deepseek-official')
               .firstOrNull;
-          if (deepseekDir != null &&
+          if (useOfficialAnthropic &&
+              deepseekDir != null &&
               (deepseekDir['settingsNs'] as String?)?.isNotEmpty == true) {
             final ns = deepseekDir['settingsNs'] as String;
             final rev = described
@@ -426,7 +513,6 @@ class LiveCangjieGateway {
             final basePath =
                 (deepseekDir['settingsPath'] as List?)?.cast<String>() ??
                     const <String>[];
-            final rawUrl = prov.baseUrl.trim();
             final anthropicUrl = rawUrl.contains('/anthropic')
                 ? rawUrl
                 : 'https://api.deepseek.com/anthropic';
@@ -619,17 +705,14 @@ class LiveCangjieGateway {
         'model': defaultModel,
       });
     }
-    final writerTarget = resolveProviderAndModel(providers, routing.writerModel);
-    final resolvedProvId = writerTarget == null
-        ? null
-        : (writerTarget.$1 == 'deepseek-official' ? 'deepseek' : writerTarget.$1);
-    final activeId = resolvedProvId != null
-        ? 'cj_$resolvedProvId'
+    final writerResolved = _resolveProviderTuple(providers, routing.writerModel);
+    final activeId = writerResolved != null
+        ? 'cj_${writerResolved.$1}'
         : (profiles.isNotEmpty ? profiles.first['id'] : null);
-    if (writerTarget != null && profiles.isNotEmpty) {
+    if (writerResolved != null && profiles.isNotEmpty) {
       final idx = profiles.indexWhere((m) => m['id'] == activeId);
       if (idx >= 0) {
-        profiles[idx]['model'] = writerTarget.$2;
+        profiles[idx]['model'] = writerResolved.$3;
       }
     }
     return {
@@ -756,26 +839,39 @@ class LiveCangjieGateway {
     }
   }
 
-  static (String, String)? resolveProviderAndModel(
+  static (String, String, String)? _resolveProviderTuple(
     List<ProviderConfig> providers,
     String displayModel,
   ) {
     final low = displayModel.trim().toLowerCase();
+    bool isDeepSeekAnthropicEligible(ProviderConfig p) {
+      final rawUrl = p.baseUrl.trim().toLowerCase();
+      return rawUrl.isEmpty ||
+          rawUrl.contains('api.deepseek.com') ||
+          rawUrl.contains('/anthropic');
+    }
+
+    String dshProviderFor(ProviderConfig p, String modelId) {
+      final lm = modelId.toLowerCase();
+      if (p.id == 'deepseek') {
+        if (isDeepSeekAnthropicEligible(p) &&
+            (lm == 'deepseek-flash' ||
+                lm == 'deepseek-v4-flash' ||
+                lm == 'deepseek-v4-pro')) {
+          return 'deepseek-official';
+        }
+        return 'deepseek';
+      }
+      return _builtinPiAiProviderId(p);
+    }
+
     if (low.isNotEmpty) {
       for (final p in providers) {
         if (!p.isConnected) continue;
         for (final m in p.models) {
           if (m.id.trim().toLowerCase() == low) {
             final exactId = m.id.trim();
-            if (p.id == 'deepseek') {
-              if (low == 'deepseek-flash' ||
-                  low == 'deepseek-v4-flash' ||
-                  low == 'deepseek-v4-pro') {
-                return ('deepseek-official', exactId);
-              }
-              return ('deepseek', exactId);
-            }
-            return (_builtinPiAiProviderId(p), exactId);
+            return (p.id, dshProviderFor(p, exactId), exactId);
           }
         }
       }
@@ -783,19 +879,22 @@ class LiveCangjieGateway {
     final ds = providers.where((p) => p.id == 'deepseek' && p.isConnected).firstOrNull;
     if (ds != null && ds.models.isNotEmpty) {
       final firstId = ds.models.first.id.trim();
-      final lowFirst = firstId.toLowerCase();
-      if (lowFirst == 'deepseek-flash' ||
-          lowFirst == 'deepseek-v4-flash' ||
-          lowFirst == 'deepseek-v4-pro') {
-        return ('deepseek-official', firstId);
-      }
-      return ('deepseek', firstId);
+      return (ds.id, dshProviderFor(ds, firstId), firstId);
     }
     final any = providers.where((p) => p.isConnected && p.models.isNotEmpty).firstOrNull;
     if (any != null) {
-      return (_builtinPiAiProviderId(any), any.models.first.id.trim());
+      final firstId = any.models.first.id.trim();
+      return (any.id, dshProviderFor(any, firstId), firstId);
     }
     return null;
+  }
+
+  static (String, String)? resolveProviderAndModel(
+    List<ProviderConfig> providers,
+    String displayModel,
+  ) {
+    final t = _resolveProviderTuple(providers, displayModel);
+    return t == null ? null : (t.$2, t.$3);
   }
 
   static String mapThinkingEffort(String uiLevel, {String? provider}) {
@@ -875,12 +974,27 @@ class LiveCangjieGateway {
   }
 
   Future<LiveNovelSnapshot> fetchNovelSnapshot(String novelId) async {
-    final kv = await plotpilot.getKvCache();
+    final chaptersRawFuture = plotpilot.listChapters(novelId);
+    final results = await Future.wait<dynamic>([
+      plotpilot.getKvCache(),
+      chaptersRawFuture,
+      plotpilot.getKnowledge(novelId),
+      plotpilot.getCastGraph(novelId),
+      plotpilot.getBible(novelId),
+      plotpilot.listForeshadows(novelId),
+      plotpilot.listTriples(novelId),
+      plotpilot.listSnapshots(novelId),
+      plotpilot.getAutopilotStatus(novelId),
+      plotpilot.getWorldbuilding(novelId),
+      plotpilot.getStoryStructure(novelId),
+      plotpilot.listBreakpoints(novelId),
+    ]);
+    final kv = results[0] as Map<String, dynamic>;
     final stats = (kv['stats'] as Map?)?.cast<String, dynamic>() ?? const {};
     final hitRatio = ((stats['cache_hit_ratio'] as num?) ?? 0.0).toDouble();
 
-    final chaptersRaw = await plotpilot.listChapters(novelId);
-    final knowledgeRaw = await plotpilot.getKnowledge(novelId);
+    final chaptersRaw = results[1] as List<Map<String, dynamic>>;
+    final knowledgeRaw = results[2] as Map<String, dynamic>;
     final beatsByChapter = <int, List<String>>{};
     final knChapters = knowledgeRaw['chapters'];
     if (knChapters is List) {
@@ -925,9 +1039,9 @@ class LiveCangjieGateway {
       );
     }).toList();
 
-    final castRaw = await plotpilot.getCastGraph(novelId);
+    final castRaw = results[3] as Map<String, dynamic>;
     final castChars = (castRaw['characters'] as List?) ?? const [];
-    final bibleRaw = await plotpilot.getBible(novelId);
+    final bibleRaw = results[4] as Map<String, dynamic>;
     final bibleChars = (bibleRaw['characters'] as List?) ?? const [];
     final charsRaw = castChars.isNotEmpty ? castChars : bibleChars;
     final palette = [
@@ -966,19 +1080,35 @@ class LiveCangjieGateway {
       ));
     }
 
-    final fsRaw = await plotpilot.listForeshadows(novelId);
+    final fsRaw = results[5] as List<Map<String, dynamic>>;
+    const impLabels = {
+      'low': '低',
+      'medium': '中',
+      'high': '高',
+      'critical': '关键',
+    };
     final foreshadows = fsRaw.map((f) {
       final title = (f['title'] as String?) ??
           (f['name'] as String?) ??
           (f['question'] as String?) ??
           '伏笔';
-      final resolved = f['status'] == 'resolved' || f['resolved'] == true;
+      final statusStr = (f['status'] as String?)?.toLowerCase() ?? '';
+      final resolved = statusStr == 'resolved' ||
+          statusStr == 'consumed' ||
+          f['resolved'] == true;
       final chapterNum = f['planted_chapter'] ?? f['chapter'];
+      final resolveCh = f['suggested_resolve_chapter'];
+      final impKey = (f['importance'] as String?)?.toLowerCase() ?? '';
+      final parts = <String>[];
+      parts.add(chapterNum != null ? '第 $chapterNum 章埋' : '伏笔台账');
+      if (resolveCh != null && !resolved) parts.add('拟第 $resolveCh 章收');
+      final impLabel = impLabels[impKey];
+      if (impLabel != null && impKey != 'medium') parts.add(impLabel);
       return ForeshadowItem(
         id: (f['id'] as String?) ?? title,
-        glyph: title.isNotEmpty ? title.substring(0, 1) : '伏',
+        glyph: title.isNotEmpty ? String.fromCharCode(title.runes.first) : '伏',
         title: title,
-        subtitle: chapterNum != null ? '第 $chapterNum 章埋' : '伏笔台账',
+        subtitle: parts.join(' · '),
         status: resolved ? '已回收' : '未回收',
         detail: (f['description'] as String?) ??
             (f['content'] as String?) ??
@@ -987,7 +1117,7 @@ class LiveCangjieGateway {
       );
     }).toList();
 
-    final triplesRaw = await plotpilot.listTriples(novelId);
+    final triplesRaw = results[6] as List<Map<String, dynamic>>;
     final triples = triplesRaw.map((t) {
       return KnowledgeTriple(
         id: (t['id'] as String?) ?? '${t['subject']}_${t['object']}',
@@ -999,7 +1129,7 @@ class LiveCangjieGateway {
       );
     }).toList();
 
-    final snapsRaw = await plotpilot.listSnapshots(novelId);
+    final snapsRaw = results[7] as List<Map<String, dynamic>>;
     final snapshots = snapsRaw.map((s) {
       return SnapshotRecord(
         id: (s['id'] as String?) ?? '',
@@ -1012,15 +1142,15 @@ class LiveCangjieGateway {
       );
     }).toList();
 
-    final apStatus = await plotpilot.getAutopilotStatus(novelId);
+    final apStatus = results[8] as Map<String, dynamic>;
 
-    final worldRaw = await plotpilot.getWorldbuilding(novelId);
+    final worldRaw = results[9] as Map<String, dynamic>;
     final worldDimensions = _parseWorldbuilding(worldRaw);
 
-    final structureRaw = await plotpilot.getStoryStructure(novelId);
+    final structureRaw = results[10] as Map<String, dynamic>;
     final storylines = _parseStorylines(structureRaw, chapters.length);
 
-    final bpRaw = await plotpilot.listBreakpoints(novelId);
+    final bpRaw = results[11] as List<Map<String, dynamic>>;
     final breakpoints = bpRaw.map((b) {
       return LogicBreakpointItem(
         id: (b['id'] as String?) ?? '${b['title']}_${b['chapter_number']}',
@@ -1073,7 +1203,7 @@ class LiveCangjieGateway {
               (chapters.isNotEmpty
                   ? chapters
                       .firstWhere(
-                        (c) => c.statusLabel != '已定稿',
+                        (c) => c.statusLabel != '初稿' && c.statusLabel != '二稿',
                         orElse: () => chapters.last,
                       )
                       .number
@@ -1171,10 +1301,14 @@ class LiveCangjieGateway {
     if (existing != null) return Future.value(existing);
     final inflight = _creatingSessionByConv[convId];
     if (inflight != null) return inflight;
-    final novelDir = '/root/cangjie-data/workspaces/$novelId';
+    final epoch = _sessionEpochByConv[convId] ?? 0;
+    final safeNovelId = novelId.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
+    final novelDir = '/root/cangjie-data/workspaces/${safeNovelId.isEmpty ? "default" : safeNovelId}';
     final task = dsh.createSession(cwd: novelDir, agentPreset: 'cangjie').then((sid) {
-      _sessionByConv[convId] = sid;
-      onSessionBound?.call(convId, sid);
+      if ((_sessionEpochByConv[convId] ?? 0) == epoch) {
+        _sessionByConv[convId] = sid;
+        onSessionBound?.call(convId, sid);
+      }
       return sid;
     }).whenComplete(() {
       _creatingSessionByConv.remove(convId);
@@ -1211,7 +1345,9 @@ class LiveCangjieGateway {
         if (!follow.snapshotReady.isCompleted) {
           follow.snapshotReady.complete();
         }
-        follow.onFrame?.call({'type': 'stream_error', 'error': e.toString()});
+        final handler = follow.onFrame;
+        follow.onFrame = null;
+        handler?.call({'type': 'stream_error', 'error': e.toString()});
       },
       onDone: () {
         follow.closed = true;
@@ -1255,8 +1391,9 @@ class LiveCangjieGateway {
         await pendingSync;
       }
       if (!_hasSyncedDshSettings) return;
-      if (_ensuredWorkspaces.add(novelId)) {
+      if (!_ensuredWorkspaces.contains(novelId)) {
         await runtime.ensureWorkspace(novelId);
+        _ensuredWorkspaces.add(novelId);
       }
       final sessionId = await _getOrCreateSession(convId: convId, novelId: novelId);
       final target = resolveProviderAndModel(providers, selectedModel);
@@ -1292,6 +1429,7 @@ class LiveCangjieGateway {
     required List<ProviderConfig> providers,
     required String selectedModel,
     required String thinkingIntensity,
+    RoleModelRouting? fullRouting,
     String? requestId,
     String mode = 'queue',
   }) async* {
@@ -1323,16 +1461,18 @@ class LiveCangjieGateway {
     if (!_hasSyncedDshSettings) {
       await syncSettings(
         providers: providers,
-        routing: RoleModelRouting(
-          chatModel: selectedModel,
-          thinkingIntensity: thinkingIntensity,
-        ),
+        routing: fullRouting ??
+            RoleModelRouting(
+              chatModel: selectedModel,
+              thinkingIntensity: thinkingIntensity,
+            ),
         activeNovelId: novelId,
       );
     }
 
-    if (_ensuredWorkspaces.add(novelId)) {
+    if (!_ensuredWorkspaces.contains(novelId)) {
       await runtime.ensureWorkspace(novelId);
+      _ensuredWorkspaces.add(novelId);
     }
 
     var sessionId = await _getOrCreateSession(convId: convId, novelId: novelId);
@@ -1589,13 +1729,13 @@ class LiveCangjieGateway {
     }
 
     var follow = _ensurePersistentFollow(sessionId);
+    follow.onFrame = handleFrame;
     if (!follow.snapshotReady.isCompleted) {
       await follow.snapshotReady.future.timeout(
         const Duration(milliseconds: 500),
         onTimeout: () {},
       );
     }
-    follow.onFrame = handleFrame;
 
     try {
       try {
@@ -1620,13 +1760,13 @@ class LiveCangjieGateway {
           );
           _selectedModelByConv[convId] = selKey;
           follow = _ensurePersistentFollow(sessionId);
+          follow.onFrame = handleFrame;
           if (!follow.snapshotReady.isCompleted) {
             await follow.snapshotReady.future.timeout(
               const Duration(milliseconds: 500),
               onTimeout: () {},
             );
           }
-          follow.onFrame = handleFrame;
           await dsh.sendPrompt(
             sessionId: sessionId,
             requestId: reqId,
@@ -1637,9 +1777,17 @@ class LiveCangjieGateway {
           rethrow;
         }
       }
-      await for (final ev in streamSubController.stream) {
-        yield ev;
-        if (ev.kind == 'done') break;
+      try {
+        await for (final ev in streamSubController.stream.timeout(const Duration(seconds: 180))) {
+          yield ev;
+          if (ev.kind == 'done') break;
+        }
+      } on TimeoutException {
+        yield const DshTurnEvent(
+          kind: 'error',
+          text: '等待模型响应超时（180 秒无新输出），请检查网络或重试。',
+        );
+        yield const DshTurnEvent(kind: 'done');
       }
     } finally {
       if (identical(follow.onFrame, handleFrame)) {
@@ -1736,7 +1884,7 @@ class LiveCangjieGateway {
             kind: 'tool_done',
             id: (part['toolCallId'] as String?) ?? (part['id'] as String?),
             toolName: (part['name'] as String?) ?? (part['toolName'] as String?) ?? 'tool',
-            toolOutput: rawRes is String ? rawRes : jsonEncode(rawRes),
+            toolOutput: rawRes == null ? '' : (rawRes is String ? rawRes : jsonEncode(rawRes)),
           ));
         } else if (pt == 'text' && !skipTextIfStreamed) {
           final txt = (part['text'] as String?) ?? '';

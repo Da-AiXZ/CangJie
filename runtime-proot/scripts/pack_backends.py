@@ -92,7 +92,8 @@ def _should_skip_dsh_rel(rel_posix: str) -> bool:
                 return True
             if rel_posix.endswith("/koffi/src/koffi/CMakeLists.txt"):
                 return True
-    if parts[-1].endswith(BAD_EXTS) or parts[-1].upper().endswith(".CMD"):
+    lower_name = parts[-1].lower()
+    if lower_name.endswith(tuple(e.lower() for e in BAD_EXTS)) or lower_name.endswith(".cmd"):
         return True
     if parts[-1] in BAD_NAMES:
         return True
@@ -137,6 +138,8 @@ def _pack_plotpilot(tar: tarfile.TarFile, src_root: pathlib.Path) -> int:
             if f.endswith((".pyc", ".pyo")):
                 continue
             fp = pathlib.Path(dp) / f
+            if _is_reparse_or_link(fp):
+                continue
             data = fp.read_bytes()
             mode = 0o755 if f.endswith(".sh") else 0o644
             _add_file_bytes(tar, f"{arc_dir}/{f}", data, mode)
@@ -186,23 +189,30 @@ def _pack_missing_repo_peers(
         for p in (dsh_root / "node_modules" / ".pnpm" / "node_modules" / "@deepseek-ai").iterdir()
     }
     repo_pkgs: dict[str, pathlib.Path] = {}
-    for pj in repo_root.rglob("package.json"):
-        if "node_modules" in pj.parts:
+    for sub in ("packages", "vendor"):
+        sub_dir = repo_root / sub
+        if not sub_dir.is_dir():
             continue
-        try:
-            data = json.loads(pj.read_text(encoding="utf-8"))
-            if "name" in data:
-                repo_pkgs[data["name"]] = pj.parent
-        except Exception:
-            pass
+        for pj in sorted(sub_dir.rglob("package.json")):
+            if "node_modules" in pj.parts:
+                continue
+            try:
+                data = json.loads(pj.read_text(encoding="utf-8"))
+                if "name" in data and data["name"] not in repo_pkgs:
+                    repo_pkgs[data["name"]] = pj.parent
+            except Exception:
+                pass
 
+    missing_peers: list[str] = []
     for pkg_name in ABSENT_PEER_PACKAGES:
         pkg_dir = repo_pkgs.get(pkg_name)
         if pkg_dir is None:
+            missing_peers.append(pkg_name)
             continue
         real_pkg = os.path.realpath(pkg_dir)
         arc = _resolve_target_arc(real_pkg, root_resolved, ext_map, pnpm_map)
         if not arc:
+            missing_peers.append(pkg_name)
             continue
         short = pkg_name.split("/")[1]
         if pkg_name not in present_top:
@@ -211,6 +221,8 @@ def _pack_missing_repo_peers(
         if pkg_name not in present_hoist:
             hoist_dir = "opt/dsh/node_modules/.pnpm/node_modules/@deepseek-ai"
             _add_symlink(tar, f"{hoist_dir}/{short}", posixpath.relpath(arc, f"/{hoist_dir}"))
+    if missing_peers:
+        raise RuntimeError(f"Unresolved ABSENT_PEER_PACKAGES: {missing_peers}")
     return 0
 
 
@@ -270,7 +282,7 @@ def _pack_external_dirs(
                             _add_symlink(tar, f"{arc_dir}/{f}", posixpath.relpath(link_arc, f"/{arc_dir}"))
                         continue
                     data = fp.read_bytes()
-                    is_exec = "/node_modules/.bin/" in f"/{rel_posix}/" or "/bin/" in f"/{rel_posix}" or f.endswith((".node", ".sh"))
+                    is_exec = "/node_modules/.bin/" in f"/{rel_posix}/" or "/bin/" in f"/{rel_posix}/" or f.endswith((".sh",))
                     _add_file_bytes(tar, f"{arc_dir}/{f}", data, 0o755 if is_exec else 0o644)
                     count += 1
     return count
@@ -322,7 +334,7 @@ def _resolve_target_arc(
 def _patch_dsh_file_bytes(arc_path: str, data: bytes) -> tuple[bytes, bool]:
     if not arc_path.endswith("/@deepseek-ai/dsh-plugin-manager/lib/index.js"):
         return data, False
-    text = data.decode("utf-8")
+    text = data.decode("utf-8").replace("\r\n", "\n")
     replacements = [
         (
             "readBundles(only) {\n",
@@ -378,7 +390,7 @@ def _pack_dsh(tar: tarfile.TarFile, dsh_root: pathlib.Path, cache_dir: pathlib.P
         if rel_dir_posix:
             _add_dir(tar, arc_dir, 0o755)
 
-        is_hoist_bucket = rel_dir_posix.startswith("node_modules/.pnpm/node_modules")
+        is_hoist_bucket = rel_dir_posix == "node_modules/.pnpm/node_modules" or rel_dir_posix.startswith("node_modules/.pnpm/node_modules/")
         kept_dirs: list[str] = []
         for d in sorted(dn):
             child_rel = d if not rel_dir_posix else f"{rel_dir_posix}/{d}"
@@ -437,8 +449,8 @@ def _pack_dsh(tar: tarfile.TarFile, dsh_root: pathlib.Path, cache_dir: pathlib.P
                 patched_pm += 1
             is_exec = (
                 "/node_modules/.bin/" in f"/{child_rel}/"
-                or "/bin/" in f"/{child_rel}"
-                or f.endswith((".node", ".sh"))
+                or "/bin/" in f"/{child_rel}/"
+                or f.endswith(".sh")
             )
             _add_file_bytes(tar, arc_file, data, 0o755 if is_exec else 0o644)
             count += 1
@@ -458,8 +470,14 @@ def _pack_dsh(tar: tarfile.TarFile, dsh_root: pathlib.Path, cache_dir: pathlib.P
     )
     count += _pack_external_dirs(tar, ext_map, root_resolved, pnpm_map)
 
+    def _resolve_pnpm_key(prefix: str) -> str:
+        matches = [k for k in pnpm_map if k == prefix or k.startswith(prefix + "_")]
+        if len(matches) != 1:
+            raise RuntimeError(f"Expected exactly 1 pnpm dir matching {prefix!r}, found {matches}")
+        return pnpm_map[matches[0]]
+
     # Inject ARM64 Linux koffi + ripgrep native binaries
-    koffi_dir = pnpm_map.get("koffi@3.1.1", "koffi@3.1.1")
+    koffi_dir = _resolve_pnpm_key("koffi@3.1.1")
     koffi_base = f"opt/dsh/node_modules/.pnpm/{koffi_dir}/node_modules/@koromix/koffi-linux-arm64"
     _inject_npm_tgz(
         tar,
@@ -468,7 +486,7 @@ def _pack_dsh(tar: tarfile.TarFile, dsh_root: pathlib.Path, cache_dir: pathlib.P
         skip_prefixes=("musl_arm64/",),
         exec_suffixes=(".node",),
     )
-    rg_dir = pnpm_map.get("@vscode+ripgrep@1.18.0", "@vscode+ripgrep@1.18.0")
+    rg_dir = _resolve_pnpm_key("@vscode+ripgrep@1.18.0")
     rg_base = f"opt/dsh/node_modules/.pnpm/{rg_dir}/node_modules/@vscode/ripgrep-linux-arm64"
     _inject_npm_tgz(
         tar,
@@ -477,7 +495,7 @@ def _pack_dsh(tar: tarfile.TarFile, dsh_root: pathlib.Path, cache_dir: pathlib.P
         skip_prefixes=(),
         exec_suffixes=("bin/rg",),
     )
-    nab_dir = pnpm_map.get("node-addon-require-builtin@0.1.10", "node-addon-require-builtin@0.1.10")
+    nab_dir = _resolve_pnpm_key("node-addon-require-builtin@0.1.10")
     nab_base = f"opt/dsh/node_modules/.pnpm/{nab_dir}/node_modules/node-addon-require-builtin-linux-arm64-gnu"
     _inject_npm_tgz(
         tar,
@@ -517,8 +535,8 @@ def _inject_npm_tgz(
         for m in tf.getmembers():
             if not m.name.startswith("package/"):
                 continue
-            inner = m.name[len("package/"):]
-            if not inner or inner.startswith(skip_prefixes):
+            inner = posixpath.normpath(m.name[len("package/"):])
+            if not inner or inner == "." or inner.startswith(("/", "../")) or inner == ".." or inner.startswith(skip_prefixes):
                 continue
             arc = f"{dest_prefix}/{inner}"
             if m.isdir():
@@ -526,11 +544,17 @@ def _inject_npm_tgz(
                     _add_dir(tar, arc, 0o755)
                     created_dirs.add(arc)
             elif m.isreg():
+                fobj = tf.extractfile(m)
+                if fobj is None:
+                    continue
                 parent = posixpath.dirname(arc)
-                if parent not in created_dirs:
-                    _add_dir(tar, parent, 0o755)
-                    created_dirs.add(parent)
-                data = tf.extractfile(m).read()
+                ancestors = parent.split("/")
+                for i in range(1, len(ancestors) + 1):
+                    anc = "/".join(ancestors[:i])
+                    if anc not in created_dirs and anc not in ("opt", "opt/dsh"):
+                        _add_dir(tar, anc, 0o755)
+                        created_dirs.add(anc)
+                data = fobj.read()
                 mode = 0o755 if inner.endswith(exec_suffixes) else 0o644
                 _add_file_bytes(tar, arc, data, mode)
 
@@ -549,8 +573,12 @@ def build_backends_tarball() -> None:
         pp_files = _pack_plotpilot(tar, plotpilot_dir)
         dsh_files = _pack_dsh(tar, dsh_deploy_dir, cache_dir)
         helper_files = _pack_cangjie_helpers(tar, scripts_dir)
+    import shutil
+
     asset_cjbin.parent.mkdir(parents=True, exist_ok=True)
-    asset_cjbin.write_bytes(out_tgz.read_bytes())
+    tmp_cjbin = asset_cjbin.with_suffix(".cjbin.tmp")
+    shutil.copyfile(out_tgz, tmp_cjbin)
+    os.replace(tmp_cjbin, asset_cjbin)
     size_mb = out_tgz.stat().st_size / 1024 / 1024
     print(
         f"Built {out_tgz} & synced {asset_cjbin}: {size_mb:.2f} MB "

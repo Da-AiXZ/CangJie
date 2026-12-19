@@ -110,12 +110,15 @@ def _characters_brief(value: Any) -> str:
         value = value.get("list")
     if not isinstance(value, list):
         return _to_prompt_text(value)
-    lines = [
-        _character_line(item)
-        for item in value
-        if isinstance(item, Mapping)
-    ]
-    return "\n".join(f"- {line}" for line in lines if line)
+    lines = []
+    for item in value:
+        if isinstance(item, Mapping):
+            line = _character_line(item)
+        else:
+            line = str(item or "").strip()
+        if line:
+            lines.append(line)
+    return "\n".join(f"- {line}" for line in lines)
 
 
 def _character_card(value: Any) -> str:
@@ -149,7 +152,9 @@ def _character_card(value: Any) -> str:
         lines.append(f"- {label}: {raw}")
     voice = value.get("voice_profile")
     if isinstance(voice, Mapping) and voice:
-        lines.append(f"- 声线: {_mapping_brief(voice)}")
+        voice_text = _mapping_brief(voice).strip()
+        if voice_text:
+            lines.append(f"- 声线: {voice_text}")
     wounds = value.get("active_wounds")
     if isinstance(wounds, list) and wounds:
         lines.append(f"- 创伤触发: {_to_prompt_text(wounds)}")
@@ -160,10 +165,12 @@ def _character_card(value: Any) -> str:
 
 
 def _locations_brief(value: Any) -> str:
-    if isinstance(value, Mapping) and isinstance(value.get("list"), list):
-        value = value.get("list")
-    if not isinstance(value, list):
-        return _to_prompt_text(value)
+    if isinstance(value, Mapping) and "list" in value:
+        inner = value.get("list")
+        if isinstance(inner, list):
+            value = inner
+        else:
+            return _to_prompt_text(inner)
     if not isinstance(value, list):
         return _to_prompt_text(value)
     lines = []
@@ -197,5 +204,12 @@ def _worldbuilding_context(value: Any) -> str:
         raw = value.get(key)
         if raw in (None, "", [], {}):
             continue
-        lines.append(f"【{label}】\n{_to_prompt_text(raw)}")
+        rendered = _to_prompt_text(raw).strip()
+        if not rendered:
+            continue
+        lines.append(f"【{label}】\n{rendered}")
+    if not lines and value.get("content") not in (None, "", [], {}):
+        content_text = _to_prompt_text(value.get("content")).strip()
+        if content_text:
+            lines.append(content_text)
     return "\n\n".join(lines)

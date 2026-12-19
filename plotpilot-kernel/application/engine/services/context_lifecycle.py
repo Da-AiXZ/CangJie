@@ -16,15 +16,32 @@ DEFAULT_PHASE_THRESHOLDS: Dict[str, float] = {
 }
 
 
-def estimate_total_chapters(story_node_repository: Any, novel_id: str) -> int:
-    """Estimate target chapter count from the story structure."""
+def estimate_total_chapters(
+    story_node_repository: Any,
+    novel_id: str,
+    *,
+    novel_repository: Any = None,
+) -> int:
+    """Estimate target chapter count from the story structure and novel metadata."""
+    target_from_novel = 0
+    if novel_repository:
+        try:
+            from domain.novel.value_objects.novel_id import NovelId
+
+            novel = novel_repository.get_by_id(NovelId(novel_id))
+            tc = getattr(novel, "target_chapters", None)
+            if isinstance(tc, int) and not isinstance(tc, bool) and tc > 0:
+                target_from_novel = tc
+        except Exception as exc:
+            logger.debug("读取 novel.target_chapters 失败: %s", exc)
+
     if not story_node_repository:
-        return 100
+        return target_from_novel or 100
 
     try:
         nodes = story_node_repository.get_by_novel_sync(novel_id)
         if not nodes:
-            return 100
+            return target_from_novel or 100
 
         part_nodes = [node for node in nodes if node.node_type.value == "part"]
         for part in part_nodes:
@@ -39,6 +56,10 @@ def estimate_total_chapters(story_node_repository: Any, novel_id: str) -> int:
         if total_suggested > 0:
             return total_suggested
 
+        # 若整书已明确设置 target_chapters，优先于仅按已初始化章纲节点反推（避免 100 章书第 12 章误入终局）
+        if target_from_novel > 0:
+            return target_from_novel
+
         chapter_nodes = [node for node in nodes if node.node_type.value == "chapter"]
         if chapter_nodes:
             max_chapter = max(node.number for node in chapter_nodes)
@@ -47,7 +68,7 @@ def estimate_total_chapters(story_node_repository: Any, novel_id: str) -> int:
     except Exception as exc:
         logger.warning("估算总章节数失败: %s", exc)
 
-    return 100
+    return target_from_novel or 100
 
 
 def load_phase_thresholds(
@@ -107,9 +128,14 @@ def build_lifecycle_directive(
     thresholds: Dict[str, float],
     registry: Any,
     prompt_id: str,
+    novel_repository: Any = None,
 ) -> str:
     """Render the lifecycle behavior directive block."""
-    total = estimate_total_chapters(story_node_repository, novel_id)
+    total = estimate_total_chapters(
+        story_node_repository,
+        novel_id,
+        novel_repository=novel_repository,
+    )
     progress = chapter_number / max(total, 1)
     phase = classify_phase(progress, thresholds)
 

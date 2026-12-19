@@ -53,6 +53,7 @@ object TawcrootHelper {
     }
 
     /** Prepares bind target directories and the lightweight `/dev` symlink view for tawcroot. */
+    @Synchronized
     fun prepareMounts(rootfsDir: File, devViewDir: File) {
         val emptyDir = File(rootfsDir, "var/lib/cangjie/empty")
         val shmDir = File(rootfsDir, "var/lib/cangjie/shm")
@@ -61,10 +62,11 @@ object TawcrootHelper {
             shmDir,
             File(rootfsDir, "root"),
         ).forEach { it.mkdirs() }
-        runCatching { Os.chmod(shmDir.absolutePath, 0b111111111) }
+        runCatching { Os.chmod(shmDir.absolutePath, 0x3FF) } // 01777 sticky world-writable
 
-        if (Files.isSymbolicLink(devViewDir.toPath())) {
-            Files.deleteIfExists(devViewDir.toPath())
+        val devViewPath = devViewDir.toPath()
+        if (Files.isSymbolicLink(devViewPath) || (devViewDir.exists() && !devViewDir.isDirectory)) {
+            Files.deleteIfExists(devViewPath)
         }
         devViewDir.mkdirs()
 
@@ -100,13 +102,16 @@ object TawcrootHelper {
         innerArgs: List<String>,
     ): ProcessBuilder {
         val rootfsPath = rootfsDir.canonicalPath
+        val devViewPath = devViewDir.canonicalPath
+        val hostDataPath = hostDataDir.canonicalPath
+        val tmpPath = tmpDir.canonicalPath
         val cmd = ArrayList<String>().apply {
             add(File(nativeDir, LIBRARY).absolutePath)
             add("-s")
             add("-r")
             add(rootfsPath)
             add("-b")
-            add("${devViewDir.absolutePath}:/dev")
+            add("$devViewPath:/dev")
             add("-b")
             add("/proc:/proc")
             add("-b")
@@ -122,7 +127,7 @@ object TawcrootHelper {
                 add("/apex:/apex")
             }
             add("-b")
-            add("${hostDataDir.absolutePath}:/root/cangjie-data")
+            add("$hostDataPath:/root/cangjie-data")
             add("--")
             add("/usr/bin/env")
             add("-i")
@@ -144,7 +149,7 @@ object TawcrootHelper {
                 env.remove(key)
             }
         }
-        env["TMPDIR"] = tmpDir.absolutePath
+        env["TMPDIR"] = tmpPath
         return pb
     }
 
@@ -158,10 +163,9 @@ object TawcrootHelper {
         val root = rootfsDir.canonicalFile.toPath()
         val store = storeDirOf(rootfsDir).toPath()
         val objects = store.resolve("link")
-        recoverNewIntent(root, store, objects)
+        var incomplete = !recoverNewIntent(root, store, objects)
 
         val toMaterialize = ArrayList<Pair<Path, Path>>()
-        var incomplete = false
         Files.walkFileTree(root, object : SimpleFileVisitor<Path>() {
             override fun visitFileFailed(file: Path, exc: IOException): FileVisitResult {
                 if (file.parent != root || file.fileName.toString() !in MOUNT_POINTS) {
@@ -214,26 +218,27 @@ object TawcrootHelper {
         onLog("Untangled $converted tawcroot link(s) (incomplete=$incomplete)")
     }
 
-    private fun recoverNewIntent(root: Path, store: Path, objects: Path) {
+    private fun recoverNewIntent(root: Path, store: Path, objects: Path): Boolean {
         val intentPath = store.resolve("intent")
+        if (!Files.exists(intentPath, LinkOption.NOFOLLOW_LINKS)) return true
         val triple = try {
             Files.newInputStream(intentPath).use { input ->
                 DataInputStream(input).use { stream ->
                     val header = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN)
                     stream.readFully(header.array())
-                    if (header.getInt(0) != 0x494c5754 || header.getInt(4) != 3) return
+                    if (header.getInt(0) != 0x494c5754 || header.getInt(4) != 3) return false
                     val tokenSize = header.getInt(16)
                     val sourceSize = header.getInt(20)
                     val destinationSize = header.getInt(24)
-                    if (tokenSize !in 1..31 || sourceSize !in 0..4095 || destinationSize !in 0..4095) return
+                    if (tokenSize !in 1..31 || sourceSize !in 0..4095 || destinationSize !in 0..4095) return false
                     fun readText(n: Int) = ByteArray(n).also { stream.readFully(it) }.toString(Charsets.UTF_8)
                     val token = readText(tokenSize)
-                    if (!TOKEN_REGEX.matches(token)) return
+                    if (!TOKEN_REGEX.matches(token)) return false
                     Triple(token, readText(sourceSize), readText(destinationSize))
                 }
             }
         } catch (_: Throwable) {
-            return
+            return false
         }
         val (token, source, destination) = triple
         val objExists = try {
@@ -242,16 +247,23 @@ object TawcrootHelper {
         } catch (_: NoSuchFileException) {
             false
         }
+        var ok = true
         val work = store.resolve("work")
         val staged = listOf(work.resolve("$token.dst") to destination, work.resolve("$token.src") to source)
         if (objExists) {
             for ((entry, recorded) in staged) {
                 if (!matchesToken(entry, token)) continue
-                val dest = recoveryPath(root, recorded) ?: continue
+                val dest = recoveryPath(root, recorded)
+                if (dest == null) {
+                    ok = false
+                    continue
+                }
                 try {
                     Files.move(entry, dest)
                 } catch (_: FileAlreadyExistsException) {
                 } catch (_: NoSuchFileException) {
+                } catch (_: IOException) {
+                    ok = false
                 }
             }
         } else {
@@ -262,27 +274,31 @@ object TawcrootHelper {
                 if (matchesToken(it, token)) runCatching { Files.deleteIfExists(it) }
             }
         }
+        return ok
     }
 
     private fun recoveryPath(root: Path, recorded: String): Path? {
         if (recorded.isEmpty()) return null
-        val p = root.fileSystem.getPath(recorded)
-        if (!p.isAbsolute || !p.normalize().startsWith(root) || p == root) return null
+        val np = root.fileSystem.getPath(recorded).normalize()
+        val fileName = np.fileName ?: return null
+        val fileNameStr = fileName.toString()
+        if (!np.isAbsolute || !np.startsWith(root) || np == root || fileNameStr == "." || fileNameStr == "..") {
+            return null
+        }
         val parent = try {
-            p.parent.toRealPath()
-        } catch (_: NoSuchFileException) {
+            np.parent?.toRealPath() ?: return null
+        } catch (_: IOException) {
             return null
         }
         if (!parent.startsWith(root)) return null
-        return parent.resolve(p.fileName)
+        val candidate = parent.resolve(fileName).normalize()
+        return if (candidate.startsWith(root) && candidate != root) candidate else null
     }
 
     private fun matchesToken(path: Path, token: String): Boolean {
         return try {
             Files.readSymbolicLink(path).toString() == LINK_PREFIX + token
-        } catch (_: NoSuchFileException) {
-            false
-        } catch (_: NotLinkException) {
+        } catch (_: IOException) {
             false
         }
     }

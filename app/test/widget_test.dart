@@ -6,6 +6,8 @@ import 'package:cangjie_app/main.dart';
 import 'package:cangjie_app/models/cangjie_models.dart';
 import 'package:cangjie_app/screens/home_shell.dart';
 import 'package:cangjie_app/services/cangjie_controller.dart';
+import 'package:cangjie_app/services/live_cangjie_gateway.dart';
+import 'package:cangjie_app/services/runtime_bridge.dart';
 import 'package:cangjie_app/widgets/cangjie_icons.dart';
 
 void main() {
@@ -561,4 +563,211 @@ void main() {
     expect(find.text('批准并一键入库 PlotPilot'), findsOneWidget);
     expect(find.text('返回对话微调'), findsOneWidget);
   });
+
+  testWidgets('Ask waiting state hides typing placeholder & caret without truncating blocks, switch clears ask, cancel preserves planCard, and openRightDrawer refreshes', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    var refreshCount = 0;
+    final gw = _FakeRefreshGateway(onFetch: () {
+      refreshCount++;
+    });
+    final c = CangjieController(liveGateway: gw, enableLiveRuntime: false);
+    addTearDown(c.dispose);
+    c.runtimeStatus = const RuntimeStatus(
+      phase: 'ready',
+      ready: true,
+      plotpilotReady: true,
+      dshReady: true,
+      plotpilotUrl: 'http://127.0.0.1:8005',
+      dshUrl: 'http://127.0.0.1:3080',
+      launchMode: 'tawcroot',
+      progress: 1.0,
+      message: 'ready',
+    );
+    c.heartbeat.totalSteps = 0; // Verify zero-step guard in RightDrawer
+
+    c.activeConversation.messages.add(
+      ChatMessage(
+        id: 'a_ask_wait',
+        role: MessageRole.assistant,
+        blocks: [
+          AnswerBlock.paragraph('请先拍板世界观分支：'),
+          AnswerBlock.divider(),
+        ],
+        planCard: PlanCardAttachment(
+          planId: 'plan_keep',
+          planHash: 'hash_keep',
+          novelId: c.activeNovelId,
+          title: '《待定书》立项终稿',
+          summary: '保留卡片测试',
+          draftJson: {'novel_id': c.activeNovelId},
+        ),
+        isTyping: true,
+        streamedChars: 999999,
+      ),
+    );
+    c.openAskCard([
+      AskQuestionItem(
+        id: 'q1',
+        prompt: '主角开局身份？',
+        options: const [MapEntry('A', '散修'), MapEntry('B', '账房')],
+      ),
+    ]);
+
+    await tester.pumpWidget(MaterialApp(home: HomeShell(controller: c)));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+
+    // While waiting on ask card, '正在推演 ' placeholder MUST be hidden and paragraph + divider stay visible
+    expect(find.text('请先拍板世界观分支：'), findsOneWidget);
+    expect(find.textContaining('正在推演'), findsNothing);
+
+    // Opening right drawer must immediately trigger PlotPilot refresh & tolerate totalSteps == 0
+    c.openRightDrawer();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(refreshCount, greaterThanOrEqualTo(1));
+
+    // Cancelling active turn preserves planCard and dismisses ask card
+    await c.cancelActiveTurn();
+    await tester.pump();
+    expect(c.askCardVisible, isFalse);
+    expect(c.activeConversation.messages.last.planCard?.planId, 'plan_keep');
+
+    // Switching conversations clears any open ask card
+    c.openAskCard([
+      AskQuestionItem(
+        id: 'q2',
+        prompt: '切换清理测试',
+        options: const [MapEntry('A', '选项一')],
+      ),
+    ]);
+    c.createNewConversation();
+    await tester.pump();
+    expect(c.askCardVisible, isFalse);
+  });
+
+  testWidgets(
+      'App resume reconnects DSH and refreshes PlotPilot without aborting active turn',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(393, 852);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    SharedPreferences.setMockInitialValues({});
+    var fetchCount = 0;
+    var connectCount = 0;
+    final fake = _FakeRefreshGateway(
+      onFetch: () => fetchCount++,
+      onConnect: () => connectCount++,
+    );
+    final c = CangjieController(enableLiveRuntime: false, liveGateway: fake);
+    addTearDown(c.dispose);
+    c.runtimeStatus = _FakeRefreshGateway._readyStatus;
+    c.isSending = true;
+
+    await tester.pumpWidget(MaterialApp(home: HomeShell(controller: c)));
+    await tester.pump();
+
+    final beforeFetch = fetchCount;
+    final beforeConnect = connectCount;
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    expect(connectCount, greaterThan(beforeConnect));
+    expect(fetchCount, greaterThan(beforeFetch));
+    expect(c.isSending, isTrue);
+  });
+
+  testWidgets(
+      'Short viewport empty state never overflows, model pill keeps width, and deleteNovel/deleteConversation keep invariants',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(800, 600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    SharedPreferences.setMockInitialValues({});
+    final c = CangjieController(enableLiveRuntime: false);
+    addTearDown(c.dispose);
+    c.updateProviderField('deepseek', apiKey: 'sk-test-real');
+    c.routing.chatModel = 'deepseek-flash';
+
+    await tester.pumpWidget(MaterialApp(home: HomeShell(controller: c)));
+    await tester.pumpAndSettle();
+
+    expect(find.text('deepseek-flash'), findsOneWidget);
+    final pillRect = tester.getRect(find.text('deepseek-flash'));
+    expect(pillRect.width, greaterThan(80));
+
+    // Delete last conversation keeps one fresh conversation
+    final nid = c.activeNovelId;
+    final cid = c.activeConvId;
+    await c.deleteConversation(nid, cid);
+    expect(c.activeNovel.conversations, isNotEmpty);
+
+    // Delete last novel falls back to a clean default novel
+    await c.deleteNovel(nid);
+    expect(c.novels, isNotEmpty);
+    expect(c.activeNovel.conversations, isNotEmpty);
+  });
+}
+
+class _FakeRefreshGateway extends LiveCangjieGateway {
+  final VoidCallback onFetch;
+  final VoidCallback? onConnect;
+  _FakeRefreshGateway({required this.onFetch, this.onConnect}) : super();
+
+  static const _readyStatus = RuntimeStatus(
+    phase: 'ready',
+    ready: true,
+    plotpilotReady: true,
+    dshReady: true,
+    plotpilotUrl: 'http://127.0.0.1:8005',
+    dshUrl: 'http://127.0.0.1:3080',
+    launchMode: 'tawcroot',
+    progress: 1.0,
+    message: 'ready',
+  );
+
+  @override
+  Future<RuntimeStatus> ensureStarted() async => _readyStatus;
+
+  @override
+  Future<RuntimeStatus> getRuntimeStatus() async => _readyStatus;
+
+  @override
+  Future<bool> ensureDshConnected() async {
+    onConnect?.call();
+    return true;
+  }
+
+  @override
+  Future<LiveNovelSnapshot> fetchNovelSnapshot(String novelId) async {
+    onFetch();
+    return const LiveNovelSnapshot(
+      chapters: [],
+      characters: [],
+      worldDimensions: [],
+      storylines: [],
+      foreshadows: [],
+      triples: [],
+      breakpoints: [],
+      snapshots: [],
+      autopilotStatus: 'idle',
+      needsReview: false,
+      activeChapterNumber: 1,
+      plotPilotCacheHitRate: 0.0,
+    );
+  }
 }

@@ -184,10 +184,23 @@ class ClicheScanner:
                 )
                 hits.append(hit)
 
-        # 按位置排序
-        hits.sort(key=lambda h: h.start)
+        # 按位置排序，并在区间重叠时保留最高严重度、最长跨度命中，避免同一短语被重复计分
+        severity_rank = {"critical": 3, "warning": 2, "info": 1}
+        hits.sort(
+            key=lambda h: (
+                -severity_rank.get(h.severity, 0),
+                -(h.end - h.start),
+                h.start,
+            )
+        )
+        deduped: List[ClicheHit] = []
+        for h in hits:
+            if any(h.start < kept.end and h.end > kept.start for kept in deduped):
+                continue
+            deduped.append(h)
+        deduped.sort(key=lambda h: h.start)
 
-        return hits
+        return deduped
 
     def scan_by_category(self, text: str) -> Dict[str, List[ClicheHit]]:
         """按分类统计扫描结果"""

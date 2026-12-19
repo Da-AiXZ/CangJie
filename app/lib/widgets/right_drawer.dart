@@ -273,7 +273,7 @@ class _RightDrawerPanelState extends State<RightDrawerPanel> {
                 const Spacer(),
                 if (!card.committed)
                   SpringTap(
-                    onTap: isCommitting ? null : () => c.commitPlanCard(card),
+                    onTap: isCommitting ? () {} : () => c.commitPlanCard(card),
                     pressedScale: 0.96,
                     child: Container(
                       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
@@ -361,7 +361,9 @@ class _RightDrawerPanelState extends State<RightDrawerPanel> {
           ClipRRect(
             borderRadius: BorderRadius.circular(4),
             child: LinearProgressIndicator(
-              value: (hb.currentStepIndex / hb.totalSteps).clamp(0.0, 1.0),
+              value: hb.totalSteps <= 0
+                  ? 0.0
+                  : (hb.currentStepIndex / hb.totalSteps).clamp(0.0, 1.0),
               minHeight: 5,
               backgroundColor: const Color.fromRGBO(0, 0, 0, 0.06),
               valueColor: AlwaysStoppedAnimation<Color>(
@@ -489,7 +491,13 @@ class _RightDrawerPanelState extends State<RightDrawerPanel> {
     BuildContext context,
     CangjieController c,
   ) async {
-    final detail = await c.inspectActiveInvocation();
+    Map<String, dynamic> detail;
+    try {
+      detail = await c.inspectActiveInvocation();
+    } catch (e) {
+      c.showToast('获取产物失败：$e');
+      return;
+    }
     if (!context.mounted) return;
     final sess =
         (detail['session'] as Map?)?.cast<String, dynamic>() ?? const {};

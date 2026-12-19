@@ -21,7 +21,7 @@ class HomeShell extends StatefulWidget {
 }
 
 class _HomeShellState extends State<HomeShell>
-    with TickerProviderStateMixin {
+    with TickerProviderStateMixin, WidgetsBindingObserver {
   late final AnimationController _leftAnim;
   late final AnimationController _rightAnim;
   bool _leftTarget = false;
@@ -30,6 +30,7 @@ class _HomeShellState extends State<HomeShell>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _leftTarget = widget.controller.leftDrawerOpen;
     _rightTarget = widget.controller.rightDrawerOpen;
     _leftAnim = AnimationController(
@@ -69,7 +70,15 @@ class _HomeShellState extends State<HomeShell>
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      widget.controller.onAppResumed();
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     widget.controller.removeListener(_syncDrawerAnimations);
     _leftAnim.dispose();
     _rightAnim.dispose();
@@ -86,8 +95,13 @@ class _HomeShellState extends State<HomeShell>
         final leftWidth = screenW * 0.78;
         final rightWidth = screenW * 0.88;
 
+        final hasOverlay = c.novelModalOpen ||
+            c.sheetOpen ||
+            c.attachMenuOpen ||
+            c.leftDrawerOpen ||
+            c.rightDrawerOpen;
         return PopScope(
-      canPop: false,
+      canPop: !hasOverlay,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
         if (c.novelModalOpen) {

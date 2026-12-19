@@ -96,11 +96,11 @@ class AntiAIMetricsService:
     # 严重性权重
     SEVERITY_WEIGHTS = {"critical": 3.0, "warning": 1.0, "info": 0.3}
 
-    # 评估阈值
+    # 评估阈值（与 severity_score = (raw_score / 千字) * 10 的 0-100 量纲对齐）
     ASSESSMENT_THRESHOLDS: List[Tuple[float, str]] = [
-        (5.0, "严重"),
-        (3.0, "中等"),
-        (1.0, "轻微"),
+        (50.0, "严重"),
+        (25.0, "中等"),
+        (8.0, "轻微"),
         (0.0, "纯净"),
     ]
 

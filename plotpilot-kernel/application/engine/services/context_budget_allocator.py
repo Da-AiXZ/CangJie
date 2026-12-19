@@ -237,11 +237,11 @@ class ContextBudgetAllocator:
         
         chinese_ratio = chinese_chars / total_chars
         
-        # 加权估算
+        # 加权估算（zh_tokens / en_tokens 已按字符数分别计入，不可再次乘以比例）
         zh_tokens = chinese_chars / self.CHARS_PER_TOKEN_ZH
         en_tokens = (total_chars - chinese_chars) / self.CHARS_PER_TOKEN_EN
-        
-        return int(zh_tokens * chinese_ratio + en_tokens * (1 - chinese_ratio) + 0.5)
+
+        return int(zh_tokens + en_tokens + 0.5)
     
     def allocate(
         self,
@@ -1932,7 +1932,11 @@ class ContextBudgetAllocator:
         3. 已有最大章节号 × 1.2（保守估算，假设已完成 80%+）
         4. 兜底返回 100
         """
-        return estimate_total_chapters(self.story_node_repo, novel_id)
+        return estimate_total_chapters(
+            self.story_node_repo,
+            novel_id,
+            novel_repository=self.novel_repository,
+        )
     
     # Phase 3: 沙漏阶段默认阈值
     _DEFAULT_PHASE_THRESHOLDS = DEFAULT_PHASE_THRESHOLDS
@@ -1964,6 +1968,7 @@ class ContextBudgetAllocator:
             thresholds=self._phase_thresholds,
             registry=get_prompt_registry(),
             prompt_id=self._LIFECYCLE_PROMPT_ID,
+            novel_repository=self.novel_repository,
         )
 
     # ==================== Anti-AI T0 槽位构建方法 ====================

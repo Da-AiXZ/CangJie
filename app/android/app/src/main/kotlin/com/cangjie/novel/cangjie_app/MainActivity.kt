@@ -4,13 +4,18 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
 import android.speech.RecognizerIntent
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
+import java.security.MessageDigest
 import java.util.Locale
 
 class MainActivity : FlutterActivity() {
@@ -20,19 +25,27 @@ class MainActivity : FlutterActivity() {
         private const val REQ_NOTIF = 4103
     }
 
+    private var methodChannel: MethodChannel? = null
     private var pendingSpeechResult: MethodChannel.Result? = null
+    private var askedNotifPermissionThisSession = false
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
+        val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
+        methodChannel = channel
+        channel.setMethodCallHandler { call, result ->
             when (call.method) {
                 "ensureStarted" -> {
                     maybeRequestNotificationPermission()
-                    val intent = Intent(this, ProotRuntimeService::class.java).apply {
-                        action = ProotRuntimeService.ACTION_START
+                    try {
+                        val intent = Intent(this, ProotRuntimeService::class.java).apply {
+                            action = ProotRuntimeService.ACTION_START
+                        }
+                        startForegroundService(intent)
+                        result.success(RuntimeBridgeState.snapshotMap())
+                    } catch (t: Throwable) {
+                        result.error("FGS_START_FAILED", t.message ?: "无法启动本地引擎服务", null)
                     }
-                    startForegroundService(intent)
-                    result.success(RuntimeBridgeState.snapshotMap())
                 }
                 "getStatus" -> {
                     result.success(RuntimeBridgeState.snapshotMap())
@@ -41,42 +54,95 @@ class MainActivity : FlutterActivity() {
                     result.success(RuntimeBridgeState.snapshotLogs())
                 }
                 "restartRuntime" -> {
-                    val intent = Intent(this, ProotRuntimeService::class.java).apply {
-                        action = ProotRuntimeService.ACTION_RESTART
+                    try {
+                        val intent = Intent(this, ProotRuntimeService::class.java).apply {
+                            action = ProotRuntimeService.ACTION_RESTART
+                        }
+                        startForegroundService(intent)
+                        result.success(true)
+                    } catch (t: Throwable) {
+                        result.error("FGS_RESTART_FAILED", t.message ?: "无法重启本地引擎服务", null)
                     }
-                    startForegroundService(intent)
-                    result.success(true)
                 }
                 "stopRuntime" -> {
-                    val intent = Intent(this, ProotRuntimeService::class.java).apply {
-                        action = ProotRuntimeService.ACTION_STOP
+                    runCatching {
+                        stopService(Intent(this, ProotRuntimeService::class.java))
                     }
-                    startService(intent)
                     result.success(true)
+                }
+                "isIgnoringBatteryOptimizations" -> {
+                    val pm = getSystemService(POWER_SERVICE) as PowerManager
+                    result.success(pm.isIgnoringBatteryOptimizations(packageName))
+                }
+                "requestIgnoreBatteryOptimizations" -> {
+                    val ok = runCatching {
+                        val pm = getSystemService(POWER_SERVICE) as PowerManager
+                        if (pm.isIgnoringBatteryOptimizations(packageName)) {
+                            true
+                        } else {
+                            val req = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                                data = Uri.parse("package:$packageName")
+                            }
+                            if (req.resolveActivity(packageManager) != null) {
+                                startActivity(req)
+                            } else {
+                                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                            }
+                            true
+                        }
+                    }.getOrDefault(false)
+                    result.success(ok)
                 }
                 "startSpeechRecognition" -> {
                     launchSpeechRecognition(result)
                 }
                 "ensureWorkspace" -> {
-                    val novelId = (call.argument<String>("novelId") ?: "default")
-                        .replace(Regex("[^a-zA-Z0-9_-]"), "_")
-                        .ifBlank { "default" }
-                    val dir = java.io.File(filesDir, "cangjie-data/workspaces/$novelId")
-                    dir.mkdirs()
-                    result.success(dir.exists())
+                    val rawNovelId = (call.argument<String>("novelId") ?: "default").trim().ifBlank { "default" }
+                    val safeDirName = safeWorkspaceDirName(rawNovelId)
+                    val dir = File(filesDir, "cangjie-data/workspaces/$safeDirName")
+                    val ok = runCatching {
+                        dir.mkdirs()
+                        dir.isDirectory
+                    }.getOrDefault(false)
+                    result.success(ok)
                 }
                 else -> result.notImplemented()
             }
         }
     }
 
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        methodChannel?.setMethodCallHandler(null)
+        methodChannel = null
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    override fun onDestroy() {
+        pendingSpeechResult?.error("CANCELLED", "页面已销毁", null)
+        pendingSpeechResult = null
+        super.onDestroy()
+    }
+
+    private fun safeWorkspaceDirName(raw: String): String {
+        val cleaned = raw.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+        if (cleaned == raw && raw.length <= 64) return raw
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(raw.toByteArray(Charsets.UTF_8))
+            .take(4)
+            .joinToString("") { "%02x".format(it) }
+        val prefix = cleaned.trim('_').take(32)
+        return if (prefix.isNotEmpty()) "${prefix}_$digest" else "ws_$digest"
+    }
+
     private fun maybeRequestNotificationPermission() {
+        if (askedNotifPermissionThisSession) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
                 this,
                 Manifest.permission.POST_NOTIFICATIONS,
             ) == PackageManager.PERMISSION_GRANTED
             if (!granted) {
+                askedNotifPermissionThisSession = true
                 ActivityCompat.requestPermissions(
                     this,
                     arrayOf(Manifest.permission.POST_NOTIFICATIONS),
@@ -102,8 +168,13 @@ class MainActivity : FlutterActivity() {
             return
         }
         pendingSpeechResult = result
-        @Suppress("DEPRECATION")
-        startActivityForResult(intent, REQ_SPEECH)
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, REQ_SPEECH)
+        } catch (t: Throwable) {
+            pendingSpeechResult = null
+            result.error("SPEECH_LAUNCH_FAILED", t.message ?: "无法启动语音识别", null)
+        }
     }
 
     @Suppress("DEPRECATION")

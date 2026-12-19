@@ -50,10 +50,26 @@ function probeFts5(db: DatabaseSync): boolean {
   }
 }
 
+function runInImmediateTransaction<T>(db: DatabaseSync, fn: () => T): T {
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    const result = fn()
+    db.exec('COMMIT')
+    return result
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK')
+    } catch {
+      // Ignore rollback error if transaction already aborted.
+    }
+    throw err
+  }
+}
+
 function runMigrations(db: DatabaseSync, features: LcmDbFeatures): void {
   db.exec(`
-    PRAGMA journal_mode = WAL;
     PRAGMA busy_timeout = 5000;
+    PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;
 
     CREATE TABLE IF NOT EXISTS lcm_conversations (
@@ -155,34 +171,34 @@ function runMigrations(db: DatabaseSync, features: LcmDbFeatures): void {
   `)
 
   // Upgrade legacy ledger_entries CHECK constraint in-place when opening an older DB.
-  const existingLedgerSql = db
-    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ledger_entries'")
-    .get() as { sql?: string } | undefined
-  if (existingLedgerSql?.sql !== undefined && !existingLedgerSql.sql.includes("'iron_rule'")) {
-    db.exec(`
-      BEGIN;
-      ALTER TABLE ledger_entries RENAME TO ledger_entries_v1_backup;
-      CREATE TABLE ledger_entries (
-        id TEXT PRIMARY KEY,
-        novel_id TEXT NOT NULL,
-        entry_type TEXT NOT NULL CHECK(entry_type IN ('iron_rule', 'anchor', 'iteration', 'rejection')),
-        topic_key TEXT NOT NULL,
-        version INTEGER NOT NULL DEFAULT 1,
-        status TEXT NOT NULL,
-        summary TEXT NOT NULL,
-        reason TEXT NOT NULL DEFAULT '',
-        source_session_id TEXT,
-        source_turn INTEGER,
-        active INTEGER NOT NULL DEFAULT 1,
-        updated_at TEXT NOT NULL
-      );
-      INSERT INTO ledger_entries SELECT * FROM ledger_entries_v1_backup;
-      DROP TABLE ledger_entries_v1_backup;
-      CREATE INDEX IF NOT EXISTS idx_ledger_entries_novel
-        ON ledger_entries(novel_id, entry_type, active, updated_at);
-      COMMIT;
-    `)
-  }
+  runInImmediateTransaction(db, () => {
+    const existingLedgerSql = db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ledger_entries'")
+      .get() as { sql?: string } | undefined
+    if (existingLedgerSql?.sql !== undefined && !existingLedgerSql.sql.includes("'iron_rule'")) {
+      db.exec(`
+        ALTER TABLE ledger_entries RENAME TO ledger_entries_v1_backup;
+        CREATE TABLE ledger_entries (
+          id TEXT PRIMARY KEY,
+          novel_id TEXT NOT NULL,
+          entry_type TEXT NOT NULL CHECK(entry_type IN ('iron_rule', 'anchor', 'iteration', 'rejection')),
+          topic_key TEXT NOT NULL,
+          version INTEGER NOT NULL DEFAULT 1,
+          status TEXT NOT NULL,
+          summary TEXT NOT NULL,
+          reason TEXT NOT NULL DEFAULT '',
+          source_session_id TEXT,
+          source_turn INTEGER,
+          active INTEGER NOT NULL DEFAULT 1,
+          updated_at TEXT NOT NULL
+        );
+        INSERT INTO ledger_entries SELECT * FROM ledger_entries_v1_backup;
+        DROP TABLE ledger_entries_v1_backup;
+        CREATE INDEX IF NOT EXISTS idx_ledger_entries_novel
+          ON ledger_entries(novel_id, entry_type, active, updated_at);
+      `)
+    }
+  })
 
   if (features.fts5Available) {
     db.exec(`
@@ -243,8 +259,18 @@ export function acquireLcmDatabase(dbPath?: string): LcmDatabaseLease {
   }
 
   const db = new DatabaseSync(resolvedPath)
-  const features: LcmDbFeatures = { fts5Available: probeFts5(db) }
-  runMigrations(db, features)
+  let features: LcmDbFeatures
+  try {
+    features = { fts5Available: probeFts5(db) }
+    runMigrations(db, features)
+  } catch (err) {
+    try {
+      db.close()
+    } catch {
+      // Ignore close error while propagating init failure.
+    }
+    throw err
+  }
 
   if (resolvedPath === ':memory:') {
     let released = false

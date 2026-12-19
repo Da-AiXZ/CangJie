@@ -1383,7 +1383,12 @@ def _clamp_autopilot_words_per_chapter(w: int) -> int:
 
 
 class StartRequest(BaseModel):
-    max_auto_chapters: Optional[int] = 9999  # 保护上限，默认几乎无限制，由 target_chapters 控制实际完成点
+    max_auto_chapters: Optional[int] = Field(
+        default=9999,
+        ge=1,
+        le=9999,
+        description="保护上限，默认几乎无限制，由 target_chapters 控制实际完成点",
+    )
     target_chapters: Optional[int] = Field(
         default=None,
         ge=1,
@@ -1496,6 +1501,7 @@ async def start_autopilot(novel_id: str, body: StartRequest = StartRequest()):
             consecutive_error_count=0,
             target_chapters=resolved_tc,
             target_words_per_chapter=resolved_twpc,
+            max_auto_chapters=body.max_auto_chapters if body.max_auto_chapters is not None else 9999,
             needs_review=False,
             requires_ai_review=False,
             has_active_invocation=False,
@@ -1524,7 +1530,7 @@ async def start_autopilot(novel_id: str, body: StartRequest = StartRequest()):
         try:
             result = _persist_autopilot_running_sync(
                 novel_id,
-                max_auto_chapters=body.max_auto_chapters,
+                max_auto_chapters=body.max_auto_chapters if body.max_auto_chapters is not None else 9999,
                 target_chapters=resolved_tc,
                 target_words_per_chapter=resolved_twpc,
             )
@@ -1662,8 +1668,7 @@ async def stop_autopilot(novel_id: str):
         logger.info("autopilot stop: novel_id=%s committed STOPPED (DB 兜底)", novel_id)
         try:
             policy = AutopilotRecoveryPolicy(db, workspace=ChapterGenerationWorkspace())
-            decision = policy.decide_on_start(novel_id)
-            policy.apply_transient_cleanup(decision)
+            policy._cancel_retryable_pending_invocations(novel_id)
         except Exception as cleanup_err:
             logger.debug("autopilot stop: interrupted artifact cleanup skipped novel=%s: %s", novel_id, cleanup_err)
 
@@ -1768,12 +1773,18 @@ async def resume_from_review(novel_id: str):
         if not stage_needs_human_review(current_stage_str):
             raise HTTPException(400, f"当前不在审阅等待状态（当前：{current_stage_str}）")
 
-    # 计算下一阶段
-    if _has_chapter_nodes_under_current_act(novel_id, current_act):
+    # 计算下一阶段（避免在事件循环上同步执行 SQLite 查询）
+    has_chapters_under_act = await loop.run_in_executor(
+        _SSE_THREAD_POOL, _has_chapter_nodes_under_current_act, novel_id, current_act
+    )
+    if has_chapters_under_act:
         next_stage = NovelStage.WRITING.value
         msg = "已恢复：当前幕已有章节规划，进入正文撰写"
     else:
-        if not _macro_structure_exists(novel_id):
+        macro_exists = await loop.run_in_executor(
+            _SSE_THREAD_POOL, _macro_structure_exists, novel_id
+        )
+        if not macro_exists:
             raise HTTPException(409, "宏观结构尚未生成，不能继续自动驾驶。请先重新生成并确认结构树。")
         next_stage = NovelStage.ACT_PLANNING.value
         msg = "已恢复：继续幕级规划"

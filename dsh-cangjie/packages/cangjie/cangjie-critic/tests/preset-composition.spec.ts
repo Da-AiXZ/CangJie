@@ -86,4 +86,13 @@ describe('Cangjie presets, skills, and immutable prompts', () => {
     expect(criticYml).toContain('readOnly: true')
     expect(criticYml).not.toContain('readOnly: false')
   })
+
+  it('exports all 12 bundled skill packs in CANGJIE_SKILL_PACKS', async () => {
+    const { CANGJIE_SKILL_PACKS } = await import('../../cangjie-skills/src/index.ts')
+    expect(CANGJIE_SKILL_PACKS).toHaveLength(12)
+    expect(CANGJIE_SKILL_PACKS).toContain('genre-naodong-guize')
+    expect(CANGJIE_SKILL_PACKS).toContain('craft-prewrite-blueprint')
+    expect(CANGJIE_SKILL_PACKS).toContain('craft-divergence-and-simulation')
+    expect(CANGJIE_SKILL_PACKS).toContain('craft-character-and-pacing')
+  })
 })

@@ -17,10 +17,13 @@ class DshRpcException implements Exception {
 class DshClient {
   final String baseUrl;
   final HttpClient _http;
+  final Duration rpcTimeout;
 
   String? _cookie;
   WebSocket? _ws;
   String? _eventsClientId;
+  Future<void>? _wsConnectTask;
+  bool _disposed = false;
   int _rpcCounter = 0;
   int _streamCounter = 0;
   final Map<String, void Function(Map<String, dynamic>)> _streamHandlers = {};
@@ -38,18 +41,39 @@ class DshClient {
         '${hex.substring(16, 20)}-${hex.substring(20)}';
   }
 
-  DshClient({this.baseUrl = 'http://127.0.0.1:3080'})
-      : _http = HttpClient()
-          ..connectionTimeout = const Duration(seconds: 5);
+  DshClient({
+    this.baseUrl = 'http://127.0.0.1:3080',
+    this.rpcTimeout = const Duration(seconds: 20),
+  }) : _http = HttpClient()..connectionTimeout = const Duration(seconds: 5);
 
-  bool get isConnected => _cookie != null;
+  bool get isConnected =>
+      _cookie != null && _ws != null && _ws!.readyState == WebSocket.open;
   Stream<Map<String, dynamic>> get muxMessages => _eventBus.stream;
 
-  void dispose() {
-    _ws?.close();
+  /// Clears auth cookie, active WebSocket, and mux handlers so a restarted DSH
+  /// instance with a newly issued token can be connected cleanly.
+  void resetConnection() {
+    final ws = _ws;
     _ws = null;
+    _wsConnectTask = null;
+    _cookie = null;
+    _eventsClientId = null;
+    _streamHandlers.clear();
+    ws?.close();
+  }
+
+  void dispose() {
+    _disposed = true;
+    final ws = _ws;
+    _ws = null;
+    _cookie = null;
+    _eventsClientId = null;
+    _streamHandlers.clear();
+    ws?.close();
     _http.close(force: true);
-    _eventBus.close();
+    if (!_eventBus.isClosed) {
+      _eventBus.close();
+    }
   }
 
   /// Authenticate via `/connect?token=...&interactions=answer` and open `/api/remote.mux`.
@@ -57,67 +81,103 @@ class DshClient {
     final uri = Uri.parse(
       '$baseUrl/connect?token=${Uri.encodeQueryComponent(token)}&interactions=answer',
     );
-    final req = await _http.getUrl(uri);
+    final req = await _http.getUrl(uri).timeout(rpcTimeout);
     req.followRedirects = false;
-    final res = await req.close();
-    await res.drain<void>();
+    final res = await req.close().timeout(rpcTimeout);
+    await res.drain<void>().timeout(rpcTimeout);
+    if (res.statusCode >= 400) {
+      throw DshRpcException(
+        'http/${res.statusCode}',
+        'dsh /connect rejected: HTTP ${res.statusCode}',
+      );
+    }
     final setCookies = res.headers[HttpHeaders.setCookieHeader] ?? const <String>[];
     if (setCookies.isEmpty) {
       throw DshRpcException('auth/no-cookie', 'dsh /connect returned no session cookie');
     }
-    _cookie = setCookies.map((c) => c.split(';').first).join('; ');
-    await _ensureWebSocket();
+    final cookie = setCookies.map((c) => c.split(';').first).join('; ');
+    await _ensureWebSocket(cookieOverride: cookie);
+    _cookie = cookie;
   }
 
-  Future<void> _ensureWebSocket() async {
+  Future<void> ensureSocket() => _ensureWebSocket();
+
+  Future<void> _ensureWebSocket({String? cookieOverride}) async {
     if (_ws != null && _ws!.readyState == WebSocket.open) return;
-    final cookie = _cookie;
+    final inflight = _wsConnectTask;
+    if (inflight != null) {
+      await inflight;
+      return;
+    }
+    final cookie = cookieOverride ?? _cookie;
     if (cookie == null) {
       throw DshRpcException('auth/not-connected', 'Call connect(token) first');
     }
-    final wsUrl = baseUrl.replaceFirst('http://', 'ws://').replaceFirst('https://', 'wss://');
-    _ws = await WebSocket.connect(
-      '$wsUrl/api/remote.mux',
-      headers: {
-        HttpHeaders.cookieHeader: cookie,
-        'Origin': baseUrl,
-      },
-    );
-    _ws!.listen(
-      _onWsData,
-      onDone: () => _handleSocketDrop('WebSocket connection closed'),
-      onError: (e) => _handleSocketDrop('WebSocket error: $e'),
-    );
-
-    // Open owner forwarded-events waterfall (`$events`) so ask_user_question works.
-    final evStreamId = 'ev_${++_streamCounter}';
-    _streamHandlers[evStreamId] = (msg) {
-      if (msg['type'] != 'item') return;
-      final val = msg['value'];
-      if (val is! Map) return;
-      final ev = val.cast<String, dynamic>();
-      if (ev['type'] == 'ready' && ev['clientId'] is String) {
-        _eventsClientId = ev['clientId'] as String;
+    final task = () async {
+      final wsUrl = baseUrl
+          .replaceFirst('http://', 'ws://')
+          .replaceFirst('https://', 'wss://');
+      final ws = await WebSocket.connect(
+        '$wsUrl/api/remote.mux',
+        headers: {
+          HttpHeaders.cookieHeader: cookie,
+          'Origin': baseUrl,
+        },
+      ).timeout(const Duration(seconds: 8));
+      if (_disposed) {
+        await ws.close();
+        throw DshRpcException('client/disposed', 'DshClient disposed during connect');
       }
-      _eventBus.add({'_stream': r'$events', ...ev});
-    };
-    _ws!.add(jsonEncode({
-      'type': 'open',
-      'streamId': evStreamId,
-      'endpoint': r'$events',
-      'payload': {'args': <String, dynamic>{}},
-    }));
+      _ws = ws;
+      ws.listen(
+        _onWsData,
+        onDone: () => _handleSocketDrop(ws, 'WebSocket connection closed'),
+        onError: (e) => _handleSocketDrop(ws, 'WebSocket error: $e'),
+      );
+
+      // Open owner forwarded-events waterfall (`$events`) so ask_user_question works.
+      final evStreamId = 'ev_${++_streamCounter}';
+      _streamHandlers[evStreamId] = (msg) {
+        if (msg['type'] != 'item') return;
+        final val = msg['value'];
+        if (val is! Map) return;
+        final ev = val.cast<String, dynamic>();
+        if (ev['type'] == 'ready' && ev['clientId'] is String) {
+          _eventsClientId = ev['clientId'] as String;
+        }
+        if (!_eventBus.isClosed) {
+          _eventBus.add({'_stream': r'$events', ...ev});
+        }
+      };
+      ws.add(jsonEncode({
+        'type': 'open',
+        'streamId': evStreamId,
+        'endpoint': r'$events',
+        'payload': {'args': <String, dynamic>{}},
+      }));
+    }();
+    _wsConnectTask = task;
+    try {
+      await task;
+    } finally {
+      if (identical(_wsConnectTask, task)) {
+        _wsConnectTask = null;
+      }
+    }
   }
 
-  void _handleSocketDrop(String reason) {
+  void _handleSocketDrop(WebSocket source, String reason) {
+    if (!identical(_ws, source)) return;
     _ws = null;
     _eventsClientId = null;
-    final staleFollows = _streamHandlers.entries
-        .where((e) => e.key.startsWith('follow_'))
+    final staleIds = _streamHandlers.keys
+        .where((k) => k.startsWith('follow_') || k.startsWith('ev_'))
         .toList();
-    for (final entry in staleFollows) {
-      _streamHandlers.remove(entry.key);
-      entry.value({'type': 'error', 'error': reason});
+    for (final id in staleIds) {
+      final handler = _streamHandlers.remove(id);
+      if (id.startsWith('follow_') && handler != null) {
+        handler({'type': 'error', 'error': reason});
+      }
     }
   }
 
@@ -142,7 +202,7 @@ class DshClient {
       throw DshRpcException('auth/not-connected', 'dsh session is not authenticated');
     }
     final uri = Uri.parse('$baseUrl/api/$method');
-    final req = await _http.postUrl(uri);
+    final req = await _http.postUrl(uri).timeout(rpcTimeout);
     req.headers.contentType = ContentType.json;
     req.headers.set(HttpHeaders.cookieHeader, cookie);
     req.headers.set('Origin', baseUrl);
@@ -154,12 +214,31 @@ class DshClient {
     }));
     req.contentLength = payloadBytes.length;
     req.add(payloadBytes);
-    final res = await req.close();
-    final raw = await res.transform(utf8.decoder).join();
+    final res = await req.close().timeout(rpcTimeout);
+    final raw = await res.transform(utf8.decoder).join().timeout(rpcTimeout);
+    if (res.statusCode == 401 || res.statusCode == 403) {
+      _cookie = null;
+      throw DshRpcException(
+        'http/${res.statusCode}',
+        'dsh authentication expired: HTTP ${res.statusCode}',
+      );
+    }
     if (res.statusCode >= 400 && raw.isEmpty) {
       throw DshRpcException('http/${res.statusCode}', 'dsh RPC failed: HTTP ${res.statusCode}');
     }
-    final parsed = jsonDecode(raw) as Map<String, dynamic>;
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(raw);
+    } catch (_) {
+      throw DshRpcException(
+        'http/${res.statusCode}',
+        raw.isNotEmpty ? raw : 'dsh RPC returned non-JSON HTTP ${res.statusCode}',
+      );
+    }
+    if (decoded is! Map) {
+      throw DshRpcException('protocol/invalid', raw);
+    }
+    final parsed = decoded.cast<String, dynamic>();
     final result = parsed['result'] as Map<String, dynamic>?;
     if (result == null) {
       throw DshRpcException('protocol/invalid', raw);
@@ -285,9 +364,24 @@ class DshClient {
     void Function()? onSnapshot,
   }) async* {
     await _ensureWebSocket();
+    final ws = _ws;
+    if (ws == null || ws.readyState != WebSocket.open) {
+      throw DshRpcException('ws/closed', 'WebSocket not open after connect');
+    }
     final streamId = 'follow_${++_streamCounter}';
     final controller = StreamController<Map<String, dynamic>>();
     var snapshotDelivered = false;
+    void finishStream() {
+      _streamHandlers.remove(streamId);
+      if (!snapshotDelivered) {
+        snapshotDelivered = true;
+        onSnapshot?.call();
+      }
+      if (!controller.isClosed) {
+        controller.close();
+      }
+    }
+
     _streamHandlers[streamId] = (msg) {
       final t = msg['type'];
       if (t == 'item' && msg['value'] is Map) {
@@ -296,36 +390,38 @@ class DshClient {
           snapshotDelivered = true;
           onSnapshot?.call();
         }
-        controller.add(value);
+        if (!controller.isClosed) {
+          controller.add(value);
+        }
       } else if (t == 'error') {
-        if (!snapshotDelivered) {
-          snapshotDelivered = true;
-          onSnapshot?.call();
+        if (!controller.isClosed) {
+          controller.add({'type': 'stream_error', 'error': msg['error']});
         }
-        controller.add({'type': 'stream_error', 'error': msg['error']});
-        controller.close();
+        finishStream();
       } else if (t == 'end') {
-        if (!snapshotDelivered) {
-          snapshotDelivered = true;
-          onSnapshot?.call();
-        }
-        controller.close();
+        finishStream();
       }
     };
-    _ws!.add(jsonEncode({
-      'type': 'open',
-      'streamId': streamId,
-      'endpoint': 'session/follow',
-      'payload': {
-        'args': {
-          'request': {
-            'address': {'kind': 'session', 'sessionId': sessionId},
-            'activate': true,
-            'assistantStream': true,
+    try {
+      ws.add(jsonEncode({
+        'type': 'open',
+        'streamId': streamId,
+        'endpoint': 'session/follow',
+        'payload': {
+          'args': {
+            'request': {
+              'address': {'kind': 'session', 'sessionId': sessionId},
+              'activate': true,
+              'assistantStream': true,
+            },
           },
         },
-      },
-    }));
+      }));
+    } catch (e) {
+      _streamHandlers.remove(streamId);
+      await controller.close();
+      rethrow;
+    }
     controller.onCancel = () {
       _streamHandlers.remove(streamId);
       if (_ws != null && _ws!.readyState == WebSocket.open) {

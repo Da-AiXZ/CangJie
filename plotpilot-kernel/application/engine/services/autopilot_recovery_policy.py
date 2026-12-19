@@ -195,7 +195,7 @@ class AutopilotRecoveryPolicy:
                 novel_id=novel_id,
                 next_stage=NovelStage.WRITING.value,
                 chapter_number=chapter_number,
-                discard_transient_generation=story_pipeline and chapter_number is not None,
+                discard_transient_generation=for_start and story_pipeline and chapter_number is not None,
                 discard_transient_invocations=for_start and autopilot_stopped and story_pipeline and chapter_number is not None,
                 clear_stop_signal=True,
                 clear_pending_invocation=self._is_retryable_pending(pending),
@@ -252,6 +252,8 @@ class AutopilotRecoveryPolicy:
     def _retry_stage_after_interrupted_review(self, novel_id: str) -> str:
         latest = self._find_latest_autopilot_invocation(novel_id)
         operation = str((latest or {}).get("operation") or "")
+        if operation in {"autopilot.chapter.audit", "autopilot.chapter.aftermath"}:
+            return NovelStage.AUDITING.value
         if operation in {"autopilot.chapter.prose", "autopilot.prose.from_script", "autopilot.outline.partition"}:
             return NovelStage.WRITING.value
         if operation == "autopilot.act.plan":

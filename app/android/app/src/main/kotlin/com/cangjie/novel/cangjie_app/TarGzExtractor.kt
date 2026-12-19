@@ -2,6 +2,7 @@ package com.cangjie.novel.cangjie_app
 
 import android.content.res.AssetManager
 import android.system.Os
+import android.system.OsConstants
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
@@ -9,25 +10,31 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
 import java.util.zip.GZIPInputStream
 
 /**
- * Pure-Kotlin streaming .tar.gz extractor supporting PAX (`x`/`g`) and GNU (`L`/`K`)
- * long names/symlinks, Unix file permissions, and symlink creation outside PRoot.
+ * Pure-Kotlin streaming .tar.gz extractor supporting PAX (`x`) and GNU (`L`/`K`)
+ * long names/symlinks, Unix file permissions, path-traversal/symlink-escape checks,
+ * and relative symlink conversion for hardlinks outside PRoot.
  */
 object TarGzExtractor {
     private const val BLOCK_SIZE = 512
+    private const val MAX_METADATA_BYTES = 8 * 1024 * 1024L
 
     fun extractAssetTarGz(
         assets: AssetManager,
         assetPath: String,
         targetDir: File,
+        isCancelled: (() -> Boolean)? = null,
         onProgress: ((String) -> Unit)? = null,
     ) {
         targetDir.mkdirs()
         assets.open(assetPath).use { raw ->
             GZIPInputStream(BufferedInputStream(raw, 64 * 1024), 64 * 1024).use { gz ->
-                extractTarStream(gz, targetDir, onProgress)
+                extractTarStream(gz, targetDir, isCancelled, onProgress)
             }
         }
     }
@@ -35,8 +42,10 @@ object TarGzExtractor {
     private fun extractTarStream(
         input: InputStream,
         targetDir: File,
+        isCancelled: (() -> Boolean)?,
         onProgress: ((String) -> Unit)?,
     ) {
+        val rootPath = targetDir.canonicalFile.toPath().normalize()
         val header = ByteArray(BLOCK_SIZE)
         var paxPath: String? = null
         var paxLink: String? = null
@@ -48,6 +57,9 @@ object TarGzExtractor {
         val deferredSymlinks = ArrayList<Pair<File, String>>()
 
         while (true) {
+            if (isCancelled?.invoke() == true || Thread.currentThread().isInterrupted) {
+                throw InterruptedException("Extraction cancelled")
+            }
             if (!readFully(input, header, BLOCK_SIZE)) break
             if (isAllZero(header)) {
                 readFully(input, header, BLOCK_SIZE)
@@ -61,30 +73,42 @@ object TarGzExtractor {
             val rawLink = readTarString(header, 157, 100)
             val mode = parseOctal(header, 100, 8).toInt()
             val size = paxSize ?: parseOctal(header, 124, 12)
+            if (size < 0L) {
+                throw IllegalArgumentException("Invalid negative tar entry size: $size")
+            }
 
             if (typeFlag == 'x' || typeFlag == 'g') {
+                if (size > MAX_METADATA_BYTES) {
+                    throw IllegalArgumentException("PAX metadata too large: $size")
+                }
                 val paxBytes = readExactBytes(input, size)
                 skipPadding(input, size)
                 val parsed = parsePaxRecords(paxBytes)
                 if (typeFlag == 'x') {
                     paxPath = parsed["path"]
                     paxLink = parsed["linkpath"]
-                    paxSize = parsed["size"]?.toLongOrNull()
+                    paxSize = parsed["size"]?.toLongOrNull()?.takeIf { it >= 0L }
                 }
                 continue
             }
             if (typeFlag == 'L') {
+                if (size > MAX_METADATA_BYTES) {
+                    throw IllegalArgumentException("GNU longname too large: $size")
+                }
                 gnuLongName = readExactBytes(input, size).toString(StandardCharsets.UTF_8).trimEnd('\u0000')
                 skipPadding(input, size)
                 continue
             }
             if (typeFlag == 'K') {
+                if (size > MAX_METADATA_BYTES) {
+                    throw IllegalArgumentException("GNU longlink too large: $size")
+                }
                 gnuLongLink = readExactBytes(input, size).toString(StandardCharsets.UTF_8).trimEnd('\u0000')
                 skipPadding(input, size)
                 continue
             }
 
-            val entryName = (paxPath ?: gnuLongName ?: defaultName).trimStart('/').removePrefix("./")
+            val entryName = stripLeadingDotSlash(paxPath ?: gnuLongName ?: defaultName)
             val entryLink = paxLink ?: gnuLongLink ?: rawLink
             paxPath = null
             paxLink = null
@@ -98,9 +122,8 @@ object TarGzExtractor {
                 continue
             }
 
-            val rootPath = targetDir.toPath().toAbsolutePath().normalize()
             val outPath = rootPath.resolve(entryName).normalize()
-            if (!outPath.startsWith(rootPath)) {
+            if (!outPath.startsWith(rootPath) || outPath == rootPath || hasSymlinkParent(rootPath, outPath)) {
                 skipExact(input, size)
                 skipPadding(input, size)
                 continue
@@ -115,20 +138,26 @@ object TarGzExtractor {
                 }
                 '2' -> {
                     outFile.parentFile?.mkdirs()
-                    if (outFile.exists() || isSymlink(outFile)) outFile.delete()
-                    Os.symlink(entryLink, outFile.absolutePath)
+                    if (!hasSymlinkParent(rootPath, outPath)) {
+                        if (outFile.exists() || isSymlink(outFile)) outFile.delete()
+                        Os.symlink(entryLink, outFile.absolutePath)
+                    }
                     skipExact(input, size)
                     skipPadding(input, size)
                 }
                 '1' -> {
-                    // Fallback: convert any hardlink into relative symlink so SELinux allows it.
+                    // Convert hardlinks into relative symlinks within rootPath so SELinux allows them.
                     outFile.parentFile?.mkdirs()
-                    val cleanTarget = entryLink.trimStart('/').removePrefix("./")
-                    deferredSymlinks.add(outFile to File(targetDir, cleanTarget).absolutePath)
+                    val cleanTarget = stripLeadingDotSlash(entryLink)
+                    val targetPath = rootPath.resolve(cleanTarget).normalize()
+                    if (targetPath.startsWith(rootPath) && targetPath != rootPath && outPath.parent != null) {
+                        val relTarget = outPath.parent.relativize(targetPath).toString()
+                        deferredSymlinks.add(outFile to relTarget)
+                    }
                     skipExact(input, size)
                     skipPadding(input, size)
                 }
-                else -> {
+                '0', '\u0000' -> {
                     outFile.parentFile?.mkdirs()
                     if (outFile.exists() || isSymlink(outFile)) outFile.delete()
                     FileOutputStream(outFile).use { fos ->
@@ -138,6 +167,11 @@ object TarGzExtractor {
                     val safeMode = if (mode != 0) (mode and 0b111111111) else 0x1A4
                     runCatching { Os.chmod(outFile.absolutePath, safeMode) }
                 }
+                else -> {
+                    // Skip unsupported special entries (FIFOs, device nodes, GNU sparse, etc.).
+                    skipExact(input, size)
+                    skipPadding(input, size)
+                }
             }
 
             count++
@@ -146,25 +180,60 @@ object TarGzExtractor {
             }
         }
 
-        for ((linkFile, targetAbs) in deferredSymlinks) {
+        for ((linkFile, relTarget) in deferredSymlinks) {
+            if (hasSymlinkParent(rootPath, linkFile.toPath().normalize())) continue
             if (linkFile.exists() || isSymlink(linkFile)) linkFile.delete()
-            runCatching { Os.symlink(targetAbs, linkFile.absolutePath) }
+            runCatching { Os.symlink(relTarget, linkFile.absolutePath) }
         }
     }
 
+    private fun stripLeadingDotSlash(raw: String): String {
+        var s = raw
+        while (s.startsWith("./")) {
+            s = s.substring(2)
+        }
+        return s.trimStart('/')
+    }
+
+    private fun hasSymlinkParent(rootPath: Path, outPath: Path): Boolean {
+        val parent = outPath.parent ?: return false
+        if (!parent.startsWith(rootPath)) return true
+        val rel = rootPath.relativize(parent)
+        var cur = rootPath
+        for (part in rel) {
+            cur = cur.resolve(part)
+            if (Files.exists(cur, LinkOption.NOFOLLOW_LINKS) && Files.isSymbolicLink(cur)) {
+                return true
+            }
+        }
+        return false
+    }
+
     private fun isSymlink(file: File): Boolean =
-        runCatching { Os.lstat(file.absolutePath); true }.getOrDefault(false)
+        runCatching { OsConstants.S_ISLNK(Os.lstat(file.absolutePath).st_mode) }.getOrDefault(false)
 
     private fun parsePaxRecords(data: ByteArray): Map<String, String> {
         val result = HashMap<String, String>()
-        val text = data.toString(StandardCharsets.UTF_8)
         var pos = 0
-        while (pos < text.length) {
-            val sp = text.indexOf(' ', pos)
+        while (pos < data.size) {
+            var sp = -1
+            for (i in pos until data.size) {
+                if (data[i] == ' '.code.toByte()) {
+                    sp = i
+                    break
+                }
+            }
             if (sp <= pos) break
-            val recLen = text.substring(pos, sp).toIntOrNull() ?: break
-            val recEnd = (pos + recLen).coerceAtMost(text.length)
-            val body = text.substring(sp + 1, recEnd).trimEnd('\n')
+            val lenStr = String(data, pos, sp - pos, StandardCharsets.US_ASCII)
+            val recLen = lenStr.toIntOrNull() ?: break
+            val headerBytes = (sp - pos) + 1
+            if (recLen <= headerBytes || pos + recLen > data.size) break
+            val recEnd = pos + recLen
+            var valEnd = recEnd
+            if (valEnd > sp + 1 && data[valEnd - 1] == '\n'.code.toByte()) {
+                valEnd--
+            }
+            val body = String(data, sp + 1, valEnd - (sp + 1), StandardCharsets.UTF_8)
             val eq = body.indexOf('=')
             if (eq > 0) {
                 result[body.substring(0, eq)] = body.substring(eq + 1)
@@ -183,12 +252,19 @@ object TarGzExtractor {
 
     private fun parseOctal(buf: ByteArray, off: Int, len: Int): Long {
         var value = 0L
+        var sawDigit = false
         val max = (off + len).coerceAtMost(buf.size)
         for (i in off until max) {
             val b = buf[i].toInt() and 0xFF
-            if (b == 0 || b == ' '.code) continue
+            if (b == 0 || b == ' '.code) {
+                if (sawDigit) break
+                continue
+            }
             if (b in '0'.code..'7'.code) {
+                sawDigit = true
                 value = (value shl 3) or (b - '0'.code).toLong()
+            } else {
+                break
             }
         }
         return value

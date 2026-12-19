@@ -543,4 +543,129 @@ describe('PlotPilot bridge plugin', () => {
     expect(mock.calls.some(c => c.url === '/api/v1/ai-invocations/sess_1/accept')).toBe(true)
     expect(mock.calls.some(c => c.url === '/api/v1/ai-invocations/sess_1/commits')).toBe(true)
   })
+
+  it('guards autopilot mutation actions, isolates Unicode novel drafts, invalidates stale critic PASS, and deduplicates nested structure nodes', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'cangjie-review-'))
+    const mock = await startMockPlotPilotServer()
+    const ctx = new Context()
+    onTestFinished(async () => {
+      await ctx.fiber.dispose()
+      await mock.close()
+      await rm(dir, { recursive: true, force: true })
+    })
+
+    await mountAgentLoopTestDependencies(ctx)
+    let approvalDecision: 'allowed-once' | 'rejected' = 'rejected'
+    ctx.provide('approval' as never)
+    ctx.set('approval' as never, { request: async () => approvalDecision } as never)
+    await ctx.plugin(plotpilotPlugin, { baseUrl: mock.baseUrl, readOnly: false })
+
+    // Guarded autopilot actions reject when human denies
+    for (const action of ['accept_invocation', 'reject_invocation', 'resume_invocation', 'update_prompt_draft']) {
+      const blocked = await execTool(ctx, 'pp_autopilot_control', { novel_id: 'n1', action }, dir)
+      expect(blocked.isError, `${action} must require approval`).toBe(true)
+    }
+
+    // Unicode novel drafts stay isolated under agentCwd with collision-free slugs
+    await execTool(ctx, 'draft_update_section', {
+      novel_id: '书一',
+      novel_meta: { title: '第一本书', premise: '测试一' },
+      iron_rules: [{ topic_key: 'r1', summary: '规则一' }],
+      characters: [{ name: '甲', description: '主角' }],
+      opening_chapters: [{ chapter_number: 1, title: '开篇一', micro_beats: [{ description: '钩子' }] }],
+      critic_verdict: { status: 'PASS', summary: 'ok' },
+    }, dir)
+    await execTool(ctx, 'draft_update_section', {
+      novel_id: '书二',
+      novel_meta: { title: '第二本书', premise: '测试二' },
+    }, dir)
+    const r1 = await execTool(ctx, 'draft_read_plan', { novel_id: '书一' }, dir)
+    const r2 = await execTool(ctx, 'draft_read_plan', { novel_id: '书二' }, dir)
+    expect((r1.value as { draft: { novel_meta: { title: string } } }).draft.novel_meta.title).toBe('第一本书')
+    expect((r2.value as { draft: { novel_meta: { title: string }; iron_rules: unknown[] } }).draft.novel_meta.title).toBe('第二本书')
+    expect((r2.value as { draft: { iron_rules: unknown[] } }).draft.iron_rules).toHaveLength(0)
+
+    // Editing draft content invalidates prior critic_verdict PASS
+    await execTool(ctx, 'draft_update_section', {
+      novel_id: '书一',
+      novel_meta: { premise: '篡改后的核心创意' },
+    }, dir)
+    const pubAfterEdit = await execTool(ctx, 'draft_publish_plan', { novel_id: '书一' }, dir)
+    expect((pubAfterEdit.value as { published: boolean }).published).toBe(false)
+
+    // Nested structure children deduplication + Bible merge
+    const { PlotPilotClient, commitBlueprintPlanToPlotPilot, createEmptyDraft } = await import('../src/index.ts')
+    const client = new PlotPilotClient({ baseUrl: mock.baseUrl })
+    const customMock = createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', c => chunks.push(c as Buffer))
+      req.on('end', () => {
+        const url = req.url ?? '/'
+        const method = req.method ?? 'GET'
+        res.setHeader('Content-Type', 'application/json')
+        if (method === 'GET' && url === '/api/v1/novels/n_dup') return res.end(JSON.stringify({ id: 'n_dup' }))
+        if (method === 'GET' && url === '/api/v1/bible/novels/n_dup/bible') {
+          return res.end(JSON.stringify({
+            novel_id: 'n_dup',
+            characters: [{ id: 'char_keep', name: '旧角色', description: '保留' }],
+            world_settings: [],
+            locations: [],
+            timeline_notes: [],
+            style_notes: [],
+          }))
+        }
+        if (method === 'GET' && url === '/api/v1/novels/n_dup/structure') {
+          return res.end(JSON.stringify({
+            tree: {
+              nodes: [{
+                id: 'vol_1', node_type: 'volume', number: 1, title: 'V1',
+                children: [{
+                  id: 'act_1', node_type: 'act', number: 1, title: 'A1',
+                  children: [{ id: 'ch_1', node_type: 'chapter', number: 1, title: 'C1', children: [] }],
+                }],
+              }],
+            },
+          }))
+        }
+        if (method === 'POST' && url.endsWith('/snapshots')) {
+          res.statusCode = 201
+          return res.end(JSON.stringify({ snapshot_id: 'snap_1' }))
+        }
+        if (method === 'PUT' && url.endsWith('/bible')) {
+          const b = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { characters: Array<{ id: string }> }
+          expect(b.characters.map(c => c.id)).toContain('char_keep')
+          return res.end(JSON.stringify({ ok: true }))
+        }
+        if (method === 'POST' && url.endsWith('/structure/nodes')) {
+          throw new Error('Should not create duplicate nested structure nodes')
+        }
+        if (method === 'GET' && url.endsWith('/foreshadow-ledger')) {
+          return res.end(JSON.stringify([{ entry_id: 'fsh_existing' }]))
+        }
+        if (method === 'POST' && url.endsWith('/foreshadow-ledger')) {
+          throw new Error('Should not re-POST existing foreshadow entry_id')
+        }
+        res.end(JSON.stringify({ ok: true }))
+      })
+    })
+    await new Promise<void>(resolve => customMock.listen(0, '127.0.0.1', () => resolve()))
+    onTestFinished(() => new Promise<void>(resolve => customMock.close(() => resolve())))
+    const port = (customMock.address() as { port: number }).port
+    const c2 = new PlotPilotClient({ baseUrl: `http://127.0.0.1:${port}` })
+    const dupDraft = {
+      ...createEmptyDraft('n_dup'),
+      novel_meta: { title: '重入库测试', premise: '测试' },
+      characters: [{ name: '新角色', description: '新增' }],
+      foreshadows: [{ entry_id: 'fsh_existing', chapter: 1, question: '已存在伏笔' }],
+      structure_nodes: [
+        { node_type: 'volume' as const, number: 1, title: 'V1' },
+        { node_type: 'act' as const, number: 1, title: 'A1', parent_number: 1 },
+      ],
+      opening_chapters: [{ chapter_number: 1, title: 'C1', micro_beats: [{ description: 'b1' }] }],
+    }
+    const res = await commitBlueprintPlanToPlotPilot(c2, dupDraft)
+    expect(res.structure_nodes_committed).toBe(0)
+    expect(res.foreshadows_committed).toBe(0)
+    void client
+  })
 })

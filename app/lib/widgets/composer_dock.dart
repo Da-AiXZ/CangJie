@@ -182,7 +182,9 @@ class _ComposerDockState extends State<ComposerDock> {
                       radius: 14,
                       backgroundColor: ch.c1,
                       child: Text(
-                        ch.name.substring(0, 1),
+                        ch.name.runes.isNotEmpty
+                            ? String.fromCharCode(ch.name.runes.first)
+                            : '角',
                         style: const TextStyle(color: Colors.white, fontSize: 11),
                       ),
                     ),
@@ -235,7 +237,9 @@ class _ComposerDockState extends State<ComposerDock> {
   @override
   Widget build(BuildContext context) {
     final c = widget.controller;
-    final bottomPad = MediaQuery.paddingOf(context).bottom;
+    final bottomPad = MediaQuery.viewInsetsOf(context).bottom > 0
+        ? 0.0
+        : MediaQuery.paddingOf(context).bottom;
     final hasInput = _textCtrl.text.trim().isNotEmpty || c.pendingRefs.isNotEmpty;
     final blocked = _overlayBlocksComposerFocus;
     if (_focusNode.canRequestFocus == blocked) {
@@ -249,7 +253,7 @@ class _ComposerDockState extends State<ComposerDock> {
         if (c.attachMenuOpen)
           Positioned.fill(
             child: GestureDetector(
-              behavior: HitTestBehavior.translucent,
+              behavior: HitTestBehavior.opaque,
               onTap: c.closeAttachMenu,
             ),
           ),
@@ -396,57 +400,62 @@ class _ComposerDockState extends State<ComposerDock> {
                         ),
                       ),
                       const SizedBox(width: 4),
-                      SpringTap(
-                        onTap: () {
-                          _focusNode.unfocus();
-                          c.openSheet('models');
-                        },
-                        pressedScale: 0.96,
-                        child: Container(
-                          height: 38,
-                          padding: const EdgeInsets.symmetric(horizontal: 6),
-                          constraints: const BoxConstraints(maxWidth: 195),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(13),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              CangjieIcon(
-                                c.activeChatModelIconKey,
-                                size: 18,
-                                color: c.routing.chatModel.trim().isEmpty
-                                    ? const Color(0xFF8E8E99)
-                                    : const Color(0xFF1B1B22),
+                      Expanded(
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: SpringTap(
+                            onTap: () {
+                              _focusNode.unfocus();
+                              c.openSheet('models');
+                            },
+                            pressedScale: 0.96,
+                            child: Container(
+                              height: 38,
+                              padding: const EdgeInsets.symmetric(horizontal: 6),
+                              constraints: const BoxConstraints(maxWidth: 230),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(13),
                               ),
-                              const SizedBox(width: 6),
-                              Flexible(
-                                child: Text(
-                                  c.routing.chatModel.trim().isEmpty
-                                      ? '未配置模型'
-                                      : c.routing.chatModel,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 13.5,
-                                    fontWeight: FontWeight.w500,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  CangjieIcon(
+                                    c.activeChatModelIconKey,
+                                    size: 18,
                                     color: c.routing.chatModel.trim().isEmpty
-                                        ? CangjieColors.t3
-                                        : CangjieColors.t1,
+                                        ? const Color(0xFF8E8E99)
+                                        : const Color(0xFF1B1B22),
                                   ),
-                                ),
+                                  const SizedBox(width: 6),
+                                  Flexible(
+                                    child: Text(
+                                      c.routing.chatModel.trim().isEmpty
+                                          ? '未配置模型'
+                                          : c.routing.chatModel,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 13.5,
+                                        fontWeight: FontWeight.w500,
+                                        color: c.routing.chatModel.trim().isEmpty
+                                            ? CangjieColors.t3
+                                            : CangjieColors.t1,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 3),
+                                  const Icon(
+                                    Icons.keyboard_arrow_down_rounded,
+                                    size: 15,
+                                    color: Color(0xFFA3A3AE),
+                                  ),
+                                ],
                               ),
-                              const SizedBox(width: 3),
-                              const Icon(
-                                Icons.keyboard_arrow_down_rounded,
-                                size: 15,
-                                color: Color(0xFFA3A3AE),
-                              ),
-                            ],
+                            ),
                           ),
                         ),
                       ),
-                      const Spacer(),
+                      const SizedBox(width: 4),
                       SpringTap(
                         onTap: c.toggleAttachMenu,
                         pressedScale: 0.88,
@@ -650,8 +659,12 @@ class _AskCardOverlayState extends State<_AskCardOverlay> {
   @override
   Widget build(BuildContext context) {
     final c = widget.controller;
-    final show = c.askCardVisible && c.askQuestions.isNotEmpty;
-    final bottomPad = MediaQuery.paddingOf(context).bottom;
+    final show = c.askCardVisible &&
+        c.askQuestions.isNotEmpty &&
+        (c.activeAskConvId == null || c.activeAskConvId == c.activeConvId);
+    final bottomPad = MediaQuery.viewInsetsOf(context).bottom > 0
+        ? 0.0
+        : MediaQuery.paddingOf(context).bottom;
 
     if (!show) {
       return const SizedBox.shrink();

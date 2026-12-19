@@ -14,14 +14,21 @@ export function createReadOnlyTreeCache({ roots = ROOTS, fsImpl = fs } = {}) {
   const lstat = fsImpl.lstatSync.bind(fsImpl);
   const canonical = fsImpl.realpathSync.native.bind(fsImpl.realpathSync);
   const logical = fsImpl.realpathSync.bind(fsImpl);
+  const normalizedRoots = roots.map((r) => (r.endsWith('/') ? r : r + '/'));
+  const MAX_CACHE_ENTRIES = 16_384;
   const components = new Map();
   const missPaths = new Map();
   const manifests = new Map();
-  const inRoots = (p) => roots.some((r) => (p + '/').startsWith(r));
-  const cacheable = (p) => inRoots(p) || roots.some((r) => r.startsWith(p + '/'));
+  const setBounded = (map, k, v) => {
+    if (map.size >= MAX_CACHE_ENTRIES) map.clear();
+    map.set(k, v);
+  };
+  const inRoots = (p) => normalizedRoots.some((r) => (p + '/').startsWith(r));
+  const cacheable = (p) => inRoots(p) || normalizedRoots.some((r) => r.startsWith(p + '/'));
   const eligible = (p) =>
     typeof p === 'string' &&
     p.startsWith('/') &&
+    !p.includes('//') &&
     !p.endsWith('/') &&
     !/(?:^|\/)\.{1,2}(?:\/|$)/u.test(p) &&
     inRoots(p);
@@ -51,8 +58,8 @@ export function createReadOnlyTreeCache({ roots = ROOTS, fsImpl = fs } = {}) {
           if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') return PASS;
           hit = { code: error.code, at: key };
           if (cacheable(cur)) {
-            components.set(key, hit);
-            if (key !== p) missPaths.set(p, hit);
+            setBounded(components, key, hit);
+            if (key !== p) setBounded(missPaths, p, hit);
           }
           return hit;
         }
@@ -68,11 +75,11 @@ export function createReadOnlyTreeCache({ roots = ROOTS, fsImpl = fs } = {}) {
         } else {
           hit = key;
         }
-        if (cacheable(key)) components.set(key, hit);
+        if (cacheable(key)) setBounded(components, key, hit);
       }
       if (typeof hit === 'object') {
         if (hit.code !== undefined) {
-          if (key !== p) missPaths.set(p, hit);
+          if (key !== p) setBounded(missPaths, p, hit);
           return hit;
         }
         cur = hit.link;
@@ -113,15 +120,14 @@ function missing(code, syscall, path) {
 }
 
 const utf8 = (o) =>
-  o === 'utf8' ||
-  o === 'utf-8' ||
-  (o !== null && typeof o === 'object' && /^utf-?8$/i.test(o.encoding ?? '') && o.flag === undefined);
+  (typeof o === 'string' && /^utf-?8$/i.test(o)) ||
+  (o !== null && typeof o === 'object' && o.signal == null && /^utf-?8$/i.test(o.encoding ?? '') && o.flag === undefined);
 
 const stringResult = (o) =>
   o === undefined ||
-  o === 'utf8' ||
-  o === 'utf-8' ||
-  (o !== null && typeof o === 'object' && (o.encoding === undefined || /^utf-?8$/i.test(o.encoding)));
+  o === null ||
+  (typeof o === 'string' && /^utf-?8$/i.test(o)) ||
+  (o !== null && typeof o === 'object' && (o.encoding === undefined || o.encoding === null || /^utf-?8$/i.test(o.encoding)));
 
 export function installReadOnlyCache({ roots = ROOTS, fsImpl = fs } = {}) {
   const cache = createReadOnlyTreeCache({ roots, fsImpl });

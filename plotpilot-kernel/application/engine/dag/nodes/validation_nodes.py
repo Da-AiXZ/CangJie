@@ -214,15 +214,15 @@ class AntiAINode(BaseNode):
             recommendations = []
 
             try:
-                from application.audit.services.cliche_scanner import ClicheScanner
-                scanner = ClicheScanner()
-                result = scanner.scan(content)
+                from application.audit.services.anti_ai_audit import get_anti_ai_auditor
+                auditor = get_anti_ai_auditor()
+                result = auditor.scan_chapter(str(context.get("chapter_id") or ""), content)
                 if result:
-                    severity_score = getattr(result, "severity_score", 0.0)
-                    hits = getattr(result, "hits", [])
-                    recommendations = getattr(result, "recommendations", [])
+                    severity_score = float(getattr(result.metrics, "severity_score", 0.0))
+                    hits = list(getattr(result, "hits", []) or [])
+                    recommendations = list(getattr(result, "recommendations", []) or [])
             except Exception as e:
-                logger.warning(f"ClicheScanner 调用失败: {e}")
+                logger.warning(f"AntiAIAuditor 调用失败: {e}")
 
             return NodeResult(
                 outputs={"severity_score": severity_score, "hits": hits, "recommendations": recommendations},

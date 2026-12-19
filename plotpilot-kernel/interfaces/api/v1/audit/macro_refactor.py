@@ -32,7 +32,7 @@ router = APIRouter(prefix="/novels", tags=["macro-refactor"])
 @router.get("/{novel_id}/macro-refactor/breakpoints", response_model=List[LogicBreakpoint])
 async def scan_breakpoints(
     novel_id: str,
-    trait: str = Query(..., description="Target character trait (e.g., '冷酷')"),
+    trait: Optional[str] = Query(None, description="Target character trait (e.g., '冷酷')"),
     conflict_tags: Optional[str] = Query(None, description="Custom conflict tags (comma-separated)"),
     scanner: MacroRefactorScanner = Depends(get_macro_refactor_scanner)
 ) -> List[LogicBreakpoint]:
@@ -54,6 +54,8 @@ async def scan_breakpoints(
     Raises:
         HTTPException: 500 if internal error occurs
     """
+    if not trait or not trait.strip():
+        return []
     try:
         # Parse conflict_tags if provided
         parsed_conflict_tags = None

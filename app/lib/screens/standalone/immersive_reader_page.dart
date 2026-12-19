@@ -49,21 +49,52 @@ class ImmersiveReaderPage extends StatelessWidget {
           title: ch.title,
           subtitle: '${ch.volumeLabel} · ${ch.auditSummary}',
           actions: [
-            IconButton(
+            PopupMenuButton<String>(
               icon: const Icon(Icons.ios_share_rounded,
                   size: 20, color: CangjieColors.t1),
-              onPressed: () {
-                if (ch.bodyText.trim().isEmpty) {
-                  c.showToast('本章暂无正文可导出');
-                  return;
+              tooltip: '导出',
+              onSelected: (value) async {
+                try {
+                  if (value == 'chapter') {
+                    if (ch.bodyText.trim().isEmpty) {
+                      c.showToast('本章暂无正文可导出');
+                      return;
+                    }
+                    await SharePlus.instance.share(
+                      ShareParams(
+                        text: '# ${ch.title}\n\n${ch.bodyText}',
+                        subject: ch.title,
+                      ),
+                    );
+                  } else if (value == 'book') {
+                    final written = c.chapters
+                        .where((x) => x.bodyText.trim().isNotEmpty)
+                        .toList();
+                    if (written.isEmpty) {
+                      c.showToast('本书暂无已生成正文可导出');
+                      return;
+                    }
+                    final buf = StringBuffer('# ${c.activeNovel.title}\n\n');
+                    for (final item in written) {
+                      buf.writeln('## 第${item.number}章 ${item.title}\n');
+                      buf.writeln(item.bodyText.trim());
+                      buf.writeln('\n');
+                    }
+                    await SharePlus.instance.share(
+                      ShareParams(
+                        text: buf.toString(),
+                        subject: c.activeNovel.title,
+                      ),
+                    );
+                  }
+                } catch (_) {
+                  c.showToast('导出失败，请重试');
                 }
-                SharePlus.instance.share(
-                  ShareParams(
-                    text: '# ${ch.title}\n\n${ch.bodyText}',
-                    subject: ch.title,
-                  ),
-                );
               },
+              itemBuilder: (ctx) => const [
+                PopupMenuItem(value: 'chapter', child: Text('导出本章 (Markdown)')),
+                PopupMenuItem(value: 'book', child: Text('导出全书 (Markdown)')),
+              ],
             ),
           ],
           body: Column(
@@ -140,7 +171,7 @@ class ImmersiveReaderPage extends StatelessWidget {
                             SpringTap(
                               onTap: () {
                                 Navigator.pop(context);
-                                c.toggleAutopilot();
+                                c.startAutopilotForChapter(ch.number);
                               },
                               child: Container(
                                 height: 42,
@@ -249,7 +280,6 @@ class ImmersiveReaderPage extends StatelessWidget {
     int pIndex,
     List<String> paragraphs,
   ) {
-    final editCtrl = TextEditingController(text: paragraphs[pIndex]);
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -257,78 +287,130 @@ class ImmersiveReaderPage extends StatelessWidget {
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
-      builder: (ctx) => Padding(
-        padding: EdgeInsets.fromLTRB(
-          18,
-          16,
-          18,
-          18 + MediaQuery.viewInsetsOf(ctx).bottom,
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(
-              '第 ${ch.number} 章 · 第 ${pIndex + 1} 段纠偏',
-              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+      builder: (ctx) => _ParagraphEditSheet(
+        parentContext: context,
+        controller: c,
+        chapter: ch,
+        pIndex: pIndex,
+        paragraphs: paragraphs,
+      ),
+    );
+  }
+}
+
+class _ParagraphEditSheet extends StatefulWidget {
+  final BuildContext parentContext;
+  final CangjieController controller;
+  final ChapterItem chapter;
+  final int pIndex;
+  final List<String> paragraphs;
+
+  const _ParagraphEditSheet({
+    required this.parentContext,
+    required this.controller,
+    required this.chapter,
+    required this.pIndex,
+    required this.paragraphs,
+  });
+
+  @override
+  State<_ParagraphEditSheet> createState() => _ParagraphEditSheetState();
+}
+
+class _ParagraphEditSheetState extends State<_ParagraphEditSheet> {
+  late final TextEditingController _editCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _editCtrl = TextEditingController(text: widget.paragraphs[widget.pIndex]);
+  }
+
+  @override
+  void dispose() {
+    _editCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = widget.controller;
+    final ch = widget.chapter;
+    final pIndex = widget.pIndex;
+    final paragraphs = widget.paragraphs;
+    final viewBottom = MediaQuery.viewInsetsOf(context).bottom;
+    final safeBottom = viewBottom > 0 ? 0.0 : MediaQuery.paddingOf(context).bottom;
+    return Padding(
+      padding: EdgeInsets.fromLTRB(18, 16, 18, 18 + viewBottom + safeBottom),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            '第 ${ch.number} 章 · 第 ${pIndex + 1} 段纠偏',
+            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            controller: _editCtrl,
+            maxLines: 4,
+            style: cangjieSerifStyle(fontSize: 14.5, height: 1.75),
+            decoration: InputDecoration(
+              filled: true,
+              fillColor: CangjieColors.inputSurface,
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(12),
+                borderSide: BorderSide.none,
+              ),
             ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: editCtrl,
-              maxLines: 4,
-              style: cangjieSerifStyle(fontSize: 14.5, height: 1.75),
-              decoration: InputDecoration(
-                filled: true,
-                fillColor: CangjieColors.inputSurface,
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(12),
-                  borderSide: BorderSide.none,
+          ),
+          const SizedBox(height: 12),
+          ElevatedButton(
+            onPressed: () {
+              final updated = List<String>.from(paragraphs);
+              updated[pIndex] = _editCtrl.text.trim();
+              final joined = updated.where((p) => p.isNotEmpty).join('\n\n');
+              c.applyChapterContentEdit(ch.number, joined);
+              Navigator.pop(context);
+            },
+            style: ElevatedButton.styleFrom(
+              backgroundColor: CangjieColors.darkBtn,
+              foregroundColor: Colors.white,
+              shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12)),
+            ),
+            child: const Text('Level 1 · 直接保存本段并重算章后索引'),
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton(
+            onPressed: () {
+              if (c.isSending) {
+                c.showToast('当前回复仍在生成中，请等待完成或先停止后再发送');
+                return;
+              }
+              Navigator.pop(context);
+              Navigator.of(widget.parentContext).popUntil((r) => r.isFirst);
+              c.addReference(
+                RefAttachment(
+                  id: 'para_${ch.number}_$pIndex',
+                  label: '第${ch.number}章第${pIndex + 1}段',
+                  kind: 'passage',
+                  payload: paragraphs[pIndex],
                 ),
-              ),
+                closeRight: true,
+              );
+              c.sendMessage(
+                '我对第 ${ch.number} 章这一段不满意：「${paragraphs[pIndex]}」。请诊断原因并帮我调度 PlotPilot 定向纠偏（修补或回滚重跑）。',
+              );
+            },
+            style: OutlinedButton.styleFrom(
+              foregroundColor: CangjieColors.t1,
+              shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12)),
             ),
-            const SizedBox(height: 12),
-            ElevatedButton(
-              onPressed: () {
-                final updated = List<String>.from(paragraphs);
-                updated[pIndex] = editCtrl.text.trim();
-                c.applyChapterContentEdit(ch.number, updated.join('\n\n'));
-                Navigator.pop(ctx);
-              },
-              style: ElevatedButton.styleFrom(
-                backgroundColor: CangjieColors.darkBtn,
-                foregroundColor: Colors.white,
-                shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12)),
-              ),
-              child: const Text('Level 1 · 直接保存本段并重算章后索引'),
-            ),
-            const SizedBox(height: 8),
-            OutlinedButton(
-              onPressed: () {
-                Navigator.pop(ctx);
-                Navigator.pop(context);
-                c.addReference(
-                  RefAttachment(
-                    id: 'para_${ch.number}_$pIndex',
-                    label: '第${ch.number}章第${pIndex + 1}段',
-                    kind: 'passage',
-                    payload: paragraphs[pIndex],
-                  ),
-                  closeRight: true,
-                );
-                c.sendMessage(
-                  '我对第 ${ch.number} 章这一段不满意：「${paragraphs[pIndex]}」。请诊断原因并帮我调度 PlotPilot 定向纠偏（修补或回滚重跑）。',
-                );
-              },
-              style: OutlinedButton.styleFrom(
-                foregroundColor: CangjieColors.t1,
-                shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12)),
-              ),
-              child: const Text('引用这段回对话，让 AI 调度引擎纠偏'),
-            ),
-          ],
-        ),
+            child: const Text('引用这段回对话，让 AI 调度引擎纠偏'),
+          ),
+        ],
       ),
     );
   }

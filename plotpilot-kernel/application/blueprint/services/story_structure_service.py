@@ -131,9 +131,28 @@ class StoryStructureService:
         except ValueError:
             raise ValueError(f"Invalid node_type: {node_type}")
 
-        # 如果未指定 order_index，自动计算
+        # 幂等去重：同 (novel_id, node_type, parent_id, number) 已存在则复用更新，避免重复创建
+        existing_nodes = await self.repository.get_by_novel(novel_id)
+        for existing in existing_nodes:
+            if (
+                existing.node_type == node_type_enum
+                and existing.parent_id == parent_id
+                and existing.number == number
+            ):
+                changed = False
+                if title and existing.title != title:
+                    existing.title = title
+                    changed = True
+                if description is not None and existing.description != description:
+                    existing.description = description
+                    changed = True
+                if changed:
+                    existing = await self.repository.update(existing)
+                return existing.to_dict()
+
+        # 如果未指定 order_index，自动计算（兼容 parent_id is None 的根节点）
         if order_index is None:
-            siblings = await self.repository.get_children(parent_id)
+            siblings = [n for n in existing_nodes if n.parent_id == parent_id]
             order_index = len(siblings)
 
         # 创建节点

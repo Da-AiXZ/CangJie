@@ -1,5 +1,4 @@
 import 'dart:math';
-import 'package:flutter/gestures.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
@@ -387,10 +386,6 @@ class _ConversationThreadViewState extends State<_ConversationThreadView> {
           child: Listener(
             onPointerDown: (_) {
               _pointerDown = true;
-              if (_scrollController.hasClients &&
-                  _scrollController.position.maxScrollExtent > 0) {
-                _interruptFollowFromUser();
-              }
             },
             onPointerUp: (_) => _pointerDown = false,
             onPointerCancel: (_) => _pointerDown = false,
@@ -440,6 +435,7 @@ class _ConversationThreadViewState extends State<_ConversationThreadView> {
                         : _AiMessageWidget(
                             message: msg,
                             controller: c,
+                            isLastMessage: index == msgs.length - 1,
                           );
                   },
                 ),
@@ -546,12 +542,19 @@ class _EmptyStateView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: EdgeInsets.fromLTRB(22, topInset, 22, 160),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final bottomPad = constraints.maxHeight < 520 ? 110.0 : 160.0;
+        final innerMinH =
+            (constraints.maxHeight - topInset - bottomPad).clamp(0.0, double.infinity);
+        return SingleChildScrollView(
+          padding: EdgeInsets.fromLTRB(22, topInset, 22, bottomPad),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(minHeight: innerMinH),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
           Container(
             width: 50,
             height: 50,
@@ -655,7 +658,10 @@ class _EmptyStateView extends StatelessWidget {
             },
           ),
         ],
-      ),
+            ),
+          ),
+        );
+      },
     );
   }
 }
@@ -731,16 +737,19 @@ class _UserBubbleWidgetState extends State<_UserBubbleWidget> {
               ),
               child: LayoutBuilder(
                 builder: (context, constraints) {
+                  final textScaler = MediaQuery.textScalerOf(context);
                   final painter = TextPainter(
                     text: TextSpan(
                       text: widget.message.plainText,
                       style: textStyle,
                     ),
                     textDirection: TextDirection.ltr,
+                    textScaler: textScaler,
                     maxLines: 5,
                   )..layout(maxWidth: constraints.maxWidth);
                   final overflows = painter.didExceedMaxLines;
-                  final collapsedHeight = 15 * 1.62 * 5;
+                  painter.dispose();
+                  final collapsedHeight = textScaler.scale(15) * 1.62 * 5;
 
                   return Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -903,16 +912,25 @@ class _SmoothPushRowState extends State<_SmoothPushRow>
 class _AiMessageWidget extends StatelessWidget {
   final ChatMessage message;
   final CangjieController controller;
+  final bool isLastMessage;
 
   const _AiMessageWidget({
     required this.message,
     required this.controller,
+    this.isLastMessage = false,
   });
 
   @override
   Widget build(BuildContext context) {
     final segs = message.effectiveSegments;
+    final isWaitingForAsk = message.isTyping &&
+        isLastMessage &&
+        controller.askCardVisible &&
+        controller.askQuestions.isNotEmpty &&
+        (controller.activeAskConvId == null ||
+            controller.activeAskConvId == controller.activeConvId);
     if (message.isTyping && segs.isEmpty) {
+      if (isWaitingForAsk) return const SizedBox.shrink();
       return _SmoothPushRow(
         key: ValueKey('${message.id}_typing_only'),
         animate: true,
@@ -923,6 +941,7 @@ class _AiMessageWidget extends StatelessWidget {
     final totalChars = message.totalAnswerChars;
     final budget = message.streamedChars.clamp(0, totalChars);
     final isStreaming = message.isTyping || budget < totalChars;
+    final truncateAtBudget = budget < totalChars;
     var remainingBudget = budget;
     var lastContentSegIdx = -1;
     for (var sIdx = segs.length - 1; sIdx >= 0; sIdx--) {
@@ -964,7 +983,10 @@ class _AiMessageWidget extends StatelessWidget {
             messageId: '${message.id}_seg_$sIdx',
             blocks: seg.blocks,
             charBudget: segBudget,
-            isStreaming: isStreaming && sIdx == lastContentSegIdx,
+            showCaret: isStreaming &&
+                !isWaitingForAsk &&
+                sIdx == lastContentSegIdx,
+            truncateAtBudget: truncateAtBudget,
             animateBlocks: message.isTyping,
             onToast: controller.showToast,
           ),
@@ -977,7 +999,7 @@ class _AiMessageWidget extends StatelessWidget {
       children.add(
         _SmoothPushRow(
           key: ValueKey('${message.id}_plan_${card.planId}'),
-          animate: true,
+          animate: message.isTyping,
           child: Padding(
             padding: const EdgeInsets.only(top: 12),
             child: _InlinePlanCardWidget(
@@ -998,7 +1020,7 @@ class _AiMessageWidget extends StatelessWidget {
       );
     }
 
-    if (message.isTyping) {
+    if (message.isTyping && !isWaitingForAsk) {
       children.add(
         _SmoothPushRow(
           key: ValueKey('${message.id}_typing_tail'),
@@ -1102,7 +1124,9 @@ class _InlinePlanCardWidget extends StatelessWidget {
             Row(
               children: [
                 SpringTap(
-                  onTap: (card.committed || isCommitting) ? null : onApprove,
+                  onTap: isCommitting
+                      ? () {}
+                      : (card.committed ? null : onApprove),
                   pressedScale: 0.96,
                   child: Container(
                     padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 7),
@@ -1685,6 +1709,7 @@ class _ThinkingLedTickerState extends State<_ThinkingLedTicker>
       textDirection: TextDirection.ltr,
     )..layout();
     _measuredTextW = tp.width;
+    tp.dispose();
   }
 
   void _onTick(Duration elapsed) {
@@ -1867,18 +1892,23 @@ List<InlineSpan> _buildMarkdownSpans(
       if (linkMatch != null) {
         final label = linkMatch.group(1)!;
         final url = linkMatch.group(2)!;
-        spans.add(TextSpan(
-          text: label,
-          style: const TextStyle(
-            color: CangjieColors.accText,
-            decoration: TextDecoration.underline,
-            fontWeight: FontWeight.w500,
-          ),
-          recognizer: TapGestureRecognizer()
-            ..onTap = () {
+        spans.add(WidgetSpan(
+          alignment: PlaceholderAlignment.baseline,
+          baseline: TextBaseline.alphabetic,
+          child: GestureDetector(
+            onTap: () {
               Clipboard.setData(ClipboardData(text: url));
               onToast('已复制链接：$url');
             },
+            child: Text(
+              label,
+              style: baseStyle.copyWith(
+                color: CangjieColors.accText,
+                decoration: TextDecoration.underline,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ),
         ));
       } else {
         spans.add(TextSpan(text: tok));
@@ -1912,7 +1942,8 @@ class _AnswerBodyWidget extends StatelessWidget {
   final String messageId;
   final List<AnswerBlock> blocks;
   final int charBudget;
-  final bool isStreaming;
+  final bool showCaret;
+  final bool truncateAtBudget;
   final bool animateBlocks;
   final ValueChanged<String> onToast;
 
@@ -1920,7 +1951,8 @@ class _AnswerBodyWidget extends StatelessWidget {
     required this.messageId,
     required this.blocks,
     required this.charBudget,
-    required this.isStreaming,
+    required this.showCaret,
+    required this.truncateAtBudget,
     required this.animateBlocks,
     required this.onToast,
   });
@@ -1936,7 +1968,12 @@ class _AnswerBodyWidget extends StatelessWidget {
         remaining -= src.length;
         return src;
       }
-      final slice = src.substring(0, remaining);
+      var end = remaining;
+      if (end > 0 && end < src.length) {
+        final code = src.codeUnitAt(end - 1);
+        if (code >= 0xD800 && code <= 0xDBFF) end--;
+      }
+      final slice = src.substring(0, end);
       remaining = 0;
       return slice;
     }
@@ -1950,7 +1987,7 @@ class _AnswerBodyWidget extends StatelessWidget {
     }
 
     for (var i = 0; i < blocks.length; i++) {
-      if (remaining <= 0 && isStreaming) break;
+      if (remaining <= 0 && truncateAtBudget) break;
       final b = blocks[i];
       switch (b.type) {
         case AnswerBlockType.heading:
@@ -2289,7 +2326,7 @@ class _AnswerBodyWidget extends StatelessWidget {
       }
     }
 
-    if (isStreaming) {
+    if (showCaret) {
       widgets.add(const _BlinkingCaret());
     }
 
@@ -2407,14 +2444,20 @@ class _TableBlockCard extends StatelessWidget {
                 ),
                 _BarIconBtn(
                   icon: Icons.download_rounded,
-                  onTap: () {
-                    SharePlus.instance.share(
-                      ShareParams(
-                        text: _toMarkdown(),
-                        subject: block.tableTitle ?? '仓颉表格导出',
-                      ),
-                    );
-                    onToast('已导出为 Markdown');
+                  onTap: () async {
+                    try {
+                      final res = await SharePlus.instance.share(
+                        ShareParams(
+                          text: _toMarkdown(),
+                          subject: block.tableTitle ?? '仓颉表格导出',
+                        ),
+                      );
+                      if (res.status == ShareResultStatus.success) {
+                        onToast('已导出为 Markdown');
+                      }
+                    } catch (e) {
+                      onToast('导出失败：$e');
+                    }
                   },
                 ),
                 _BarIconBtn(
@@ -2423,9 +2466,15 @@ class _TableBlockCard extends StatelessWidget {
                 ),
                 _BarIconBtn(
                   icon: Icons.share_outlined,
-                  onTap: () => SharePlus.instance.share(
-                    ShareParams(text: _toMarkdown()),
-                  ),
+                  onTap: () async {
+                    try {
+                      await SharePlus.instance.share(
+                        ShareParams(text: _toMarkdown()),
+                      );
+                    } catch (e) {
+                      onToast('分享失败：$e');
+                    }
+                  },
                 ),
               ],
             ),

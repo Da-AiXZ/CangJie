@@ -126,9 +126,25 @@ class NovelService:
             ("novel.writing_style", writing_style, "string", "写作风格"),
             ("novel.special_requirements", special_requirements, "string", "特殊要求"),
         ]
-        repo = SqliteVariableHubRepository(get_database())
+        db = get_database()
+        repo = SqliteVariableHubRepository(db)
         for key, value, value_type, display_name in values:
             if value in ("", None):
+                if key == "novel.special_requirements":
+                    try:
+                        db.execute(
+                            """
+                            UPDATE variable_values
+                            SET is_current = 0
+                            WHERE scope_key = ?
+                              AND variable_key IN ('novel.setup.special_requirements', 'novel.special_requirements')
+                              AND is_current = 1
+                            """,
+                            (context_key,),
+                        )
+                        db.commit()
+                    except Exception:
+                        pass
                 continue
             repo.set_value(
                 VariableWrite(
@@ -278,6 +294,29 @@ class NovelService:
             novel_id: 小说 ID
         """
         self.novel_repository.delete(NovelId(novel_id))
+        # Best-effort cleanup of auxiliary tables lacking ON DELETE CASCADE (e.g. evolution snapshots)
+        try:
+            from application.paths import get_db_path
+            from infrastructure.persistence.database.connection import get_database
+            from infrastructure.persistence.database.write_dispatch import sqlite_writes_bypass_queue
+
+            db = get_database(get_db_path())
+            with sqlite_writes_bypass_queue():
+                for tbl in (
+                    "chapter_evolution_snapshots",
+                    "chapter_evolution_action_log",
+                    "chapter_evolution_conflicts",
+                    "chapter_bridges",
+                    "chapter_guardrail_snapshots",
+                    "anti_ai_audits",
+                ):
+                    try:
+                        db.execute(f"DELETE FROM {tbl} WHERE novel_id = ?", (novel_id,))
+                    except Exception:
+                        pass
+                db.commit()
+        except Exception:
+            pass
 
     def add_chapter(
         self,

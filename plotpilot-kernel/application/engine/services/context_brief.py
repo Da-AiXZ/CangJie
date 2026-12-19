@@ -12,9 +12,9 @@ def get_chapter_generation_hint(novel_id: str, chapter_number: int) -> str:
     """Load the author's chapter-specific generation hint."""
     try:
         from application.paths import get_db_path
-        from infrastructure.persistence.database.connection import DatabaseConnection
+        from infrastructure.persistence.database.connection import get_database
 
-        db = DatabaseConnection(str(get_db_path()))
+        db = get_database(get_db_path())
         row = db.fetch_one(
             "SELECT generation_hint FROM chapters WHERE novel_id=? AND number=?",
             (novel_id, chapter_number),
@@ -32,9 +32,9 @@ def get_novel_special_requirements(novel_id: str) -> str:
 
     try:
         from application.paths import get_db_path
-        from infrastructure.persistence.database.connection import DatabaseConnection
+        from infrastructure.persistence.database.connection import get_database
 
-        db = DatabaseConnection(str(get_db_path()))
+        db = get_database(get_db_path())
         row = db.fetch_one(
             "SELECT generation_prefs_json FROM novels WHERE id=?",
             (novel_id,),
@@ -51,7 +51,7 @@ def get_novel_special_requirements(novel_id: str) -> str:
             WHERE scope_key = ?
               AND variable_key IN ('novel.setup.special_requirements', 'novel.special_requirements')
               AND is_current = 1
-            ORDER BY version_number DESC LIMIT 1
+            ORDER BY datetime(created_at) DESC, rowid DESC, version_number DESC LIMIT 1
             """,
             (f"novel_id:{novel_id}",),
         )

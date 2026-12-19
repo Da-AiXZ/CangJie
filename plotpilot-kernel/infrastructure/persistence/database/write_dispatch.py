@@ -4,6 +4,7 @@ SQLite 单机多写竞争者全部经 mp.Queue → 单一消费者线程顺序�
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import logging
 import re
 import threading
@@ -18,7 +19,9 @@ logger = logging.getLogger(__name__)
 _sqlite_writer_thread_ident: Optional[int] = None
 
 # interfaces.main startup：在持久化消费者线程就绪之前允许直连 SQLite（见 startup_sqlite_writes_bypass_queue）
-_startup_sqlite_bootstrap_depth = 0
+_startup_sqlite_bootstrap_depth: contextvars.ContextVar[int] = contextvars.ContextVar(
+    "_startup_sqlite_bootstrap_depth", default=0
+)
 
 
 def register_sqlite_writer_thread() -> None:
@@ -45,12 +48,11 @@ def sqlite_writes_bypass_queue():
     仅用于启动早期迁移、测试初始化，或必须写后立刻读的轻量交互态。
     注意：上下文内不要使用 ``await``。
     """
-    global _startup_sqlite_bootstrap_depth
-    _startup_sqlite_bootstrap_depth += 1
+    token = _startup_sqlite_bootstrap_depth.set(_startup_sqlite_bootstrap_depth.get() + 1)
     try:
         yield
     finally:
-        _startup_sqlite_bootstrap_depth -= 1
+        _startup_sqlite_bootstrap_depth.reset(token)
 
 
 @contextlib.contextmanager
@@ -62,7 +64,7 @@ def startup_sqlite_writes_bypass_queue():
 
 def allow_direct_sqlite_writes() -> bool:
     """脚本 / 迁移 / 启动早期 bypass / 个别单测可走直连写库；正式运行时默认走队列。"""
-    if _startup_sqlite_bootstrap_depth > 0:
+    if _startup_sqlite_bootstrap_depth.get() > 0:
         return True
     return SQLiteWriteEnvironmentSettings.from_env().direct_writes
 

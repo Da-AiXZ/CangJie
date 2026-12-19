@@ -457,7 +457,10 @@ class DaemonHostMixin:
 
 
     def _merge_autopilot_status_from_db(self, novel: Novel) -> None:
-        """用户点「停止」只改 DB；写库前必须合并，否则会覆盖 STOPPED。"""
+        """用户点「停止」只改 DB；写库前必须合并，否则会覆盖 STOPPED。
+        不要用 DB 中尚未落盘更新的旧 RUNNING 覆盖内存里刚置位的 STOPPED / ERROR。"""
+        if novel.autopilot_status in (AutopilotStatus.STOPPED, AutopilotStatus.ERROR):
+            return
         status = self._read_autopilot_status_ephemeral(novel.novel_id)
         if status is not None:
             novel.autopilot_status = status

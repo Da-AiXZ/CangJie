@@ -22,7 +22,8 @@ export class PlotPilotHttpError extends Error {
 }
 
 export function resolvePlotPilotBaseUrl(explicit?: string): string {
-  const raw = explicit ?? process.env.PLOTPILOT_URL ?? 'http://127.0.0.1:8005'
+  const candidates = [explicit, process.env.PLOTPILOT_URL, 'http://127.0.0.1:8005']
+  const raw = candidates.find(v => typeof v === 'string' && v.trim().length > 0)!.trim()
   return raw.replace(/\/+$/, '')
 }
 
@@ -69,7 +70,11 @@ export class PlotPilotClient {
         throw new PlotPilotHttpError(res.status, path, text.slice(0, 600))
       }
       if (text.length === 0) return {} as T
-      return JSON.parse(text) as T
+      try {
+        return JSON.parse(text) as T
+      } catch (err) {
+        throw new PlotPilotHttpError(res.status, path, `Invalid JSON response: ${text.slice(0, 200)} (${err instanceof Error ? err.message : String(err)})`)
+      }
     } finally {
       clearTimeout(timer)
       if (signal !== undefined) signal.removeEventListener('abort', onParentAbort)
@@ -147,6 +152,10 @@ export class PlotPilotClient {
 
   updateWorldbuilding(novelId: string, payload: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> {
     return this.request('PUT', `/api/v1/novels/${encodeURIComponent(novelId)}/worldbuilding`, payload, signal)
+  }
+
+  listForeshadows(novelId: string, signal?: AbortSignal): Promise<unknown> {
+    return this.request('GET', `/api/v1/novels/${encodeURIComponent(novelId)}/foreshadow-ledger`, undefined, signal)
   }
 
   addForeshadow(novelId: string, payload: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> {

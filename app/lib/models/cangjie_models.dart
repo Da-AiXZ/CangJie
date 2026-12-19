@@ -509,7 +509,10 @@ class NovelProject {
     List<ConversationThread>? conversations,
   }) : conversations = conversations ?? [];
 
-  String get markChar => title.isNotEmpty ? title.substring(0, 1) : '书';
+  String get markChar {
+    final it = title.runes.iterator;
+    return it.moveNext() ? String.fromCharCode(it.current) : '书';
+  }
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -719,7 +722,7 @@ class ChapterItem {
   final String volumeLabel;
   final String title;
   final String statusLabel; // '初稿' | '二稿' | '草稿' | '未生成'
-  final int wordCount;
+  int wordCount;
   final double tensionScore; // 0..10
   final String goal;
   final String conflict;

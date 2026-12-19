@@ -5,8 +5,8 @@
  * @module @deepseek-ai/dsh-cangjie-plotpilot/drafts
  */
 
-import { createHash } from 'node:crypto'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { PlotPilotClient, PlotPilotHttpError } from './client.ts'
@@ -154,10 +154,11 @@ export interface PlanReadiness {
   readonly missing: string[]
 }
 
-const knownNovelDraftDirs = new Map<string, string>()
-
 function safeSlug(raw: string): string {
-  return raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'default'
+  const trimmed = raw.trim() || 'default'
+  const ascii = trimmed.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_').replace(/^_+|_+$/g, '').slice(0, 32)
+  const digest = createHash('sha256').update(trimmed).digest('hex').slice(0, 8)
+  return ascii ? `${ascii}_${digest}` : `n_${digest}`
 }
 
 export function resolveDraftPaths(options: {
@@ -165,21 +166,21 @@ export function resolveDraftPaths(options: {
   readonly configDraftsRoot?: string
   readonly novelId?: string
 }): { readonly draftsDir: string; readonly jsonPath: string; readonly mdPath: string } {
-  let draftsDir: string | undefined
+  const slug = options.novelId !== undefined && options.novelId.trim().length > 0
+    ? safeSlug(options.novelId)
+    : undefined
+  let draftsDir: string
   if (options.agentCwd !== undefined && options.agentCwd.trim().length > 0) {
-    draftsDir = join(resolve(options.agentCwd.trim()), 'drafts')
-    if (options.novelId !== undefined && options.novelId.trim().length > 0) {
-      knownNovelDraftDirs.set(options.novelId.trim(), draftsDir)
-    }
-  } else if (options.novelId !== undefined && knownNovelDraftDirs.has(options.novelId.trim())) {
-    draftsDir = knownNovelDraftDirs.get(options.novelId.trim())!
+    draftsDir = slug !== undefined
+      ? join(resolve(options.agentCwd.trim()), 'drafts', slug)
+      : join(resolve(options.agentCwd.trim()), 'drafts')
   } else if (options.configDraftsRoot !== undefined && options.configDraftsRoot.trim().length > 0) {
-    draftsDir = options.novelId !== undefined && options.novelId.trim().length > 0
-      ? join(resolve(options.configDraftsRoot.trim()), safeSlug(options.novelId), 'drafts')
+    draftsDir = slug !== undefined
+      ? join(resolve(options.configDraftsRoot.trim()), slug, 'drafts')
       : join(resolve(options.configDraftsRoot.trim()), 'drafts')
   } else {
     const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
-    draftsDir = join(home, 'cangjie-drafts', safeSlug(options.novelId ?? 'default'), 'drafts')
+    draftsDir = join(home, 'cangjie-drafts', slug ?? 'default', 'drafts')
   }
   return {
     draftsDir,
@@ -440,6 +441,12 @@ export function normalizeDraft(raw: Partial<BlueprintPlanDraft>, novelId: string
     iron_rules: ironRules,
     worldbuilding: mergeWorldbuildingSlices(undefined, isPlainRecord(raw.worldbuilding) ? raw.worldbuilding : {}),
     characters,
+    world_settings: Array.isArray(raw.world_settings) ? raw.world_settings : empty.world_settings,
+    locations: Array.isArray(raw.locations) ? raw.locations : empty.locations,
+    timeline_notes: Array.isArray(raw.timeline_notes) ? raw.timeline_notes : empty.timeline_notes,
+    style_notes: Array.isArray(raw.style_notes) ? raw.style_notes : empty.style_notes,
+    foreshadows: Array.isArray(raw.foreshadows) ? raw.foreshadows : empty.foreshadows,
+    structure_nodes: Array.isArray(raw.structure_nodes) ? raw.structure_nodes : empty.structure_nodes,
     opening_chapters: openingChapters,
     pending_items: Array.isArray(raw.pending_items)
       ? raw.pending_items.map(coerceText).filter(s => s.length > 0)
@@ -467,8 +474,22 @@ export function createEmptyDraft(novelId: string): BlueprintPlanDraft {
   }
 }
 
+function canonicalizeForHash(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeForHash)
+  }
+  if (value !== null && typeof value === 'object') {
+    const sorted: Record<string, unknown> = {}
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      sorted[key] = canonicalizeForHash((value as Record<string, unknown>)[key])
+    }
+    return sorted
+  }
+  return value
+}
+
 export function computePlanHash(draft: BlueprintPlanDraft): string {
-  const canonical = JSON.stringify({
+  const canonical = JSON.stringify(canonicalizeForHash({
     novel_id: draft.novel_id,
     novel_meta: draft.novel_meta,
     iron_rules: draft.iron_rules,
@@ -482,7 +503,7 @@ export function computePlanHash(draft: BlueprintPlanDraft): string {
     structure_nodes: draft.structure_nodes,
     opening_chapters: draft.opening_chapters,
     pending_items: draft.pending_items,
-  })
+  }))
   return createHash('sha256').update(canonical).digest('hex').slice(0, 16)
 }
 
@@ -515,7 +536,7 @@ export function evaluatePlanReadiness(draft: BlueprintPlanDraft): PlanReadiness 
 export function renderPlanMarkdown(draft: BlueprintPlanDraft): string {
   const m = draft.novel_meta
   const lines: string[] = [
-    `# 《${m.title ?? draft.novel_id}》立项蓝图总稿（v${draft.version}）`,
+    `# 《${(m.title ?? '').trim() || draft.novel_id}》立项蓝图总稿（v${draft.version}）`,
     `- **小说 ID**: \`${draft.novel_id}\``,
     `- **Plan Hash**: \`${draft.plan_hash ?? computePlanHash(draft)}\``,
     `- **红队审计**: ${draft.critic_verdict ? `${draft.critic_verdict.status} —— ${draft.critic_verdict.summary}` : '尚未审计'}`,
@@ -589,13 +610,25 @@ export async function readDraftFromDisk(paths: { readonly jsonPath: string }, no
   try {
     const raw = await readFile(paths.jsonPath, 'utf8')
     const parsed = JSON.parse(raw) as BlueprintPlanDraft
+    if (typeof parsed.novel_id === 'string' && parsed.novel_id.trim().length > 0 && parsed.novel_id.trim() !== novelId.trim()) {
+      throw new Error(`Draft novel_id mismatch: expected "${novelId}", found "${parsed.novel_id}"`)
+    }
     return {
       exists: true,
       draft: normalizeDraft(parsed, novelId),
     }
-  } catch {
-    return { exists: false, draft: createEmptyDraft(novelId) }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return { exists: false, draft: createEmptyDraft(novelId) }
+    }
+    throw err
   }
+}
+
+async function atomicWriteFile(filePath: string, content: string): Promise<void> {
+  const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`
+  await writeFile(tmpPath, content, 'utf8')
+  await rename(tmpPath, filePath)
 }
 
 export async function writeDraftToDisk(
@@ -610,8 +643,8 @@ export async function writeDraftToDisk(
     plan_hash: computePlanHash(normalized),
   }
   await Promise.all([
-    writeFile(paths.jsonPath, JSON.stringify(withHash, null, 2), 'utf8'),
-    writeFile(paths.mdPath, renderPlanMarkdown(withHash), 'utf8'),
+    atomicWriteFile(paths.jsonPath, JSON.stringify(withHash, null, 2)),
+    atomicWriteFile(paths.mdPath, renderPlanMarkdown(withHash)),
   ])
   return withHash
 }
@@ -694,22 +727,31 @@ export async function commitBlueprintPlanToPlotPilot(
     worldbuildingUpdated = true
   }
 
-  // 4. Bulk Story Bible (characters + world_settings + locations + timeline + style)
-  await client.ensureBible(novelId, signal)
+  // 4. Bulk Story Bible (characters + world_settings + locations + timeline + style) — merge existing to avoid wiping prior entries
+  const existingBible = await client.ensureBible(novelId, signal)
+  const mergeById = <T extends Record<string, unknown>>(existingRaw: unknown, incoming: T[]): T[] => {
+    const existingList = Array.isArray(existingRaw)
+      ? existingRaw.filter((e): e is T => Boolean(e && typeof e === 'object'))
+      : []
+    const incomingIds = new Set(incoming.map(item => String(item.id ?? '')))
+    return [...existingList.filter(e => !incomingIds.has(String(e.id ?? ''))), ...incoming]
+  }
   const characters = draft.characters.map((c, idx) => {
     const rawAny = c as unknown as Record<string, unknown>
     const rawRels = c.relationships ?? (typeof rawAny.relations === 'string'
       ? rawAny.relations.split(/[；;\n]+/).map(s => s.trim()).filter(s => s.length > 0)
       : [])
-    const relationships = rawRels.map(r => (
-      typeof r === 'string'
-        ? r
-        : {
-            target: r.target ?? r.target_name ?? '',
-            relation: r.relation ?? r.relation_type ?? '',
-            description: r.description ?? r.tension ?? '',
-          }
-    ))
+    const relationships = rawRels
+      .filter(r => r !== null && r !== undefined && (typeof r === 'string' || typeof r === 'object'))
+      .map(r => (
+        typeof r === 'string'
+          ? r
+          : {
+              target: r.target ?? r.target_name ?? '',
+              relation: r.relation ?? r.relation_type ?? '',
+              description: r.description ?? r.tension ?? '',
+            }
+      ))
     return {
       id: stableEntityId('char', c.character_id, `${novelId}:${c.name}:${idx}`),
       name: c.name,
@@ -744,94 +786,133 @@ export async function commitBlueprintPlanToPlotPilot(
       rawParentId: l.parent_id,
     }))
     .filter(l => l.name.length > 0)
-  const validLocIds = new Set(normalizedLocs.map(l => l.id))
+  const existingLocIds = new Set(
+    Array.isArray(existingBible?.locations)
+      ? (existingBible.locations as Array<Record<string, unknown>>).map(l => String(l?.id ?? '')).filter(Boolean)
+      : [],
+  )
+  const validLocIds = new Set([...existingLocIds, ...normalizedLocs.map(l => l.id)])
+  const worldSettings = draft.world_settings
+    .map((w, i) => {
+      const wAny = w as unknown as Record<string, unknown>
+      const name = coerceText(w.name)
+      const desc = coerceText(w.description ?? wAny.content ?? wAny.summary ?? wAny.rule ?? wAny.note) || name
+      return {
+        id: stableEntityId('ws', w.id, `${novelId}:${name}:${i}`),
+        name,
+        setting_type: normalizeWorldSettingType(w.setting_type),
+        description: desc,
+      }
+    })
+    .filter(w => w.name.length > 0)
+  const locationsPayload = normalizedLocs.map(({ rawParentId, ...loc }) => ({
+    ...loc,
+    ...(typeof rawParentId === 'string' && rawParentId !== loc.id && validLocIds.has(rawParentId) ? { parent_id: rawParentId } : {}),
+  }))
+  const timelineNotes = draft.timeline_notes
+    .map((t, i) => {
+      const tAny = t as unknown as Record<string, unknown>
+      const noteText = coerceText(tAny.note ?? tAny.time)
+      const desc = coerceText(t.description ?? tAny.content) || noteText
+      const event = coerceText(t.event ?? tAny.title) || noteText || desc.slice(0, 48)
+      const timePoint = coerceText(t.time_point) || noteText || `阶段${i + 1}`
+      return {
+        id: stableEntityId('tl', t.id, `${novelId}:${event}:${i}`),
+        event,
+        time_point: timePoint,
+        description: desc,
+      }
+    })
+    .filter(t => t.event.length > 0)
+  const styleNotes = draft.style_notes
+    .map((s, i) => {
+      const sAny = s as unknown as Record<string, unknown>
+      const content = coerceText(s.content ?? sAny.note ?? sAny.rule ?? sAny.summary ?? sAny.description)
+      const category = coerceText(s.category ?? sAny.type) || 'style'
+      return {
+        id: stableEntityId('st', s.id, `${novelId}:${category}:${i}`),
+        category,
+        content,
+      }
+    })
+    .filter(s => s.content.length > 0)
 
   await client.bulkUpdateBible(novelId, {
-    characters,
-    world_settings: draft.world_settings
-      .map((w, i) => {
-        const wAny = w as unknown as Record<string, unknown>
-        const name = coerceText(w.name)
-        const desc = coerceText(w.description ?? wAny.content ?? wAny.summary ?? wAny.rule ?? wAny.note) || name
-        return {
-          id: stableEntityId('ws', w.id, `${novelId}:${name}:${i}`),
-          name,
-          setting_type: normalizeWorldSettingType(w.setting_type),
-          description: desc,
-        }
-      })
-      .filter(w => w.name.length > 0),
-    locations: normalizedLocs.map(({ rawParentId, ...loc }) => ({
-      ...loc,
-      ...(typeof rawParentId === 'string' && validLocIds.has(rawParentId) ? { parent_id: rawParentId } : {}),
-    })),
-    timeline_notes: draft.timeline_notes
-      .map((t, i) => {
-        const tAny = t as unknown as Record<string, unknown>
-        const noteText = coerceText(tAny.note ?? tAny.time)
-        const desc = coerceText(t.description ?? tAny.content) || noteText
-        const event = coerceText(t.event ?? tAny.title) || noteText || desc.slice(0, 48)
-        const timePoint = coerceText(t.time_point) || noteText || `阶段${i + 1}`
-        return {
-          id: stableEntityId('tl', t.id, `${novelId}:${event}:${i}`),
-          event,
-          time_point: timePoint,
-          description: desc,
-        }
-      })
-      .filter(t => t.event.length > 0),
-    style_notes: draft.style_notes
-      .map((s, i) => {
-        const sAny = s as unknown as Record<string, unknown>
-        const content = coerceText(s.content ?? sAny.note ?? sAny.rule ?? sAny.summary ?? sAny.description)
-        const category = coerceText(s.category ?? sAny.type) || 'style'
-        return {
-          id: stableEntityId('st', s.id, `${novelId}:${category}:${i}`),
-          category,
-          content,
-        }
-      })
-      .filter(s => s.content.length > 0),
+    characters: mergeById(existingBible?.characters, characters),
+    world_settings: mergeById(existingBible?.world_settings, worldSettings),
+    locations: mergeById(existingBible?.locations, locationsPayload),
+    timeline_notes: mergeById(existingBible?.timeline_notes, timelineNotes),
+    style_notes: mergeById(existingBible?.style_notes, styleNotes),
   }, signal)
 
-  // 5. Foreshadow Ledger
+  // 5. Foreshadow Ledger (idempotent against existing entry_ids)
   let foreshadowCount = 0
-  for (let i = 0; i < draft.foreshadows.length; i += 1) {
-    const f = draft.foreshadows[i]!
-    await client.addForeshadow(novelId, {
-      entry_id: stableEntityId('fsh', f.entry_id, `${novelId}:${f.question}:${i}`),
-      chapter: f.chapter ?? 1,
-      character_id: f.character_id ?? characters[0]?.id ?? 'protagonist',
-      question: f.question,
-    }, signal)
-    foreshadowCount += 1
+  if (draft.foreshadows.length > 0) {
+    const existingLedger = await client.listForeshadows(novelId, signal).catch((err) => {
+      if (err instanceof PlotPilotHttpError && err.status === 404) return []
+      throw err
+    })
+    const existingFshList = Array.isArray(existingLedger)
+      ? existingLedger
+      : Array.isArray((existingLedger as { entries?: unknown })?.entries)
+        ? (existingLedger as { entries: unknown[] }).entries
+        : []
+    const existingFshIds = new Set(
+      existingFshList
+        .filter((e): e is Record<string, unknown> => Boolean(e && typeof e === 'object'))
+        .map(e => String(e.entry_id ?? e.id ?? ''))
+        .filter(Boolean),
+    )
+    for (let i = 0; i < draft.foreshadows.length; i += 1) {
+      const f = draft.foreshadows[i]!
+      const entryId = stableEntityId('fsh', f.entry_id, `${novelId}:${f.question}:${i}`)
+      if (existingFshIds.has(entryId)) continue
+      await client.addForeshadow(novelId, {
+        entry_id: entryId,
+        chapter: f.chapter ?? 1,
+        character_id: f.character_id ?? characters[0]?.id ?? 'protagonist',
+        question: f.question,
+      }, signal)
+      existingFshIds.add(entryId)
+      foreshadowCount += 1
+    }
   }
 
-  // 6. Structure Tree (idempotent Volumes -> Acts -> Chapter StoryNodes)
-  const existingStructure = await client.getStructure(novelId, signal).catch(() => null)
+  // 6. Structure Tree (idempotent recursive traversal of Volumes -> Acts -> Chapter StoryNodes)
+  const existingStructure = await client.getStructure(novelId, signal).catch((err) => {
+    if (err instanceof PlotPilotHttpError && err.status === 404) return null
+    throw err
+  })
   const existingTree = (existingStructure?.tree as { nodes?: unknown } | undefined)
   const existingNodesRaw = Array.isArray(existingTree?.nodes)
     ? existingTree!.nodes
     : Array.isArray(existingStructure?.nodes)
       ? existingStructure!.nodes
       : []
-  const existingNodes = existingNodesRaw.filter((n): n is Record<string, unknown> => Boolean(n && typeof n === 'object'))
 
   const volumeIdsByNumber = new Map<number, string>()
   const actIdsByNumber = new Map<number, string>()
   const existingChapterNumbers = new Set<number>()
-  for (const node of existingNodes) {
-    const nodeType = String(node.node_type ?? '')
-    const num = Number(node.number ?? 0)
-    const id = typeof node.id === 'string' ? node.id : ''
-    if (nodeType === 'volume' && id && num > 0 && !volumeIdsByNumber.has(num)) {
-      volumeIdsByNumber.set(num, id)
-    } else if (nodeType === 'act' && id && num > 0 && !actIdsByNumber.has(num)) {
-      actIdsByNumber.set(num, id)
-    } else if (nodeType === 'chapter' && num > 0) {
-      existingChapterNumbers.add(num)
+  const visitStructureNodes = (nodes: unknown[]): void => {
+    for (const rawNode of nodes) {
+      if (!rawNode || typeof rawNode !== 'object') continue
+      const node = rawNode as Record<string, unknown>
+      const nodeType = String(node.node_type ?? '')
+      const num = Number(node.number ?? 0)
+      const id = typeof node.id === 'string' ? node.id : ''
+      if (nodeType === 'volume' && id && num > 0 && !volumeIdsByNumber.has(num)) {
+        volumeIdsByNumber.set(num, id)
+      } else if (nodeType === 'act' && id && num > 0 && !actIdsByNumber.has(num)) {
+        actIdsByNumber.set(num, id)
+      } else if (nodeType === 'chapter' && num > 0) {
+        existingChapterNumbers.add(num)
+      }
+      if (Array.isArray(node.children)) {
+        visitStructureNodes(node.children)
+      }
     }
   }
+  visitStructureNodes(existingNodesRaw)
 
   let structureCount = 0
   for (const node of draft.structure_nodes.filter(n => n.node_type === 'volume')) {

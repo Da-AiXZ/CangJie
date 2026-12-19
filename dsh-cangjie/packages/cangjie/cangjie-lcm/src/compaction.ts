@@ -274,6 +274,7 @@ export class CangjieLcmEngine extends CompactionEngine {
   private readonly warnedTargets = new Set<string>()
   private readonly overflowRetries = new WeakMap<Agent, number>()
   private readonly overflowAgents = new WeakMap<Session, Agent>()
+  private disposed = false
 
   constructor(ctx: Context, config: LcmCompactionConfig = {}) {
     super(ctx)
@@ -283,17 +284,32 @@ export class CangjieLcmEngine extends CompactionEngine {
     this.answeredRoute = this.ctx.sessionProjections.register(answeredRouteProjection)
 
     // Backfill all live sessions and keep archiving every event losslessly.
+    this.ctx.effect(() => () => {
+      this.disposed = true
+      this.lease.release()
+    })
     for (const existing of this.ctx.sessions.list()) {
-      this.store.backfillSession(existing)
+      try {
+        this.store.backfillSession(existing)
+      } catch (err) {
+        this.ctx.logger.warn('cangjie-lcm backfill failed on mount', err)
+      }
     }
     this.ctx.on('session/created', (session) => {
-      this.store.backfillSession(session)
+      if (this.disposed) return
+      try {
+        this.store.backfillSession(session)
+      } catch (err) {
+        this.ctx.logger.warn('cangjie-lcm backfill failed on session/created', err)
+      }
     })
     this.ctx.on('session/event', (session, event) => {
-      this.store.ingestSessionEvent(session, event)
-    })
-    this.ctx.effect(() => () => {
-      this.lease.release()
+      if (this.disposed) return
+      try {
+        this.store.ingestSessionEvent(session, event)
+      } catch (err) {
+        this.ctx.logger.warn('cangjie-lcm ingest failed on session/event', err)
+      }
     })
 
     if (this.config.auto) this.registerAutomaticCompaction()
@@ -402,9 +418,13 @@ export class CangjieLcmEngine extends CompactionEngine {
 
     const reserved = header.config.maxTokens ?? info.defaultMaxTokens ?? 0
     const available = Math.max(1024, info.context.contextWindow - reserved)
+    const effectiveHeadroom = Math.min(
+      this.config.headroomTokens,
+      Math.max(0, Math.floor(available * (1 - this.config.thresholdRatio))),
+    )
     const thresholdTokens = Math.min(
       Math.max(1, Math.floor(available * this.config.thresholdRatio)),
-      Math.max(1, available - this.config.headroomTokens),
+      Math.max(1, available - effectiveHeadroom),
     )
     const retainTokens = this.config.retainTokens ?? Math.floor(available * this.config.retainRatio)
 
@@ -447,25 +467,26 @@ export class CangjieLcmEngine extends CompactionEngine {
     return this.runCompactionTransaction(agent, start, end, { owner: 'current-turn', stability: 'whole-surface' }, signal)
   }
 
-  override compactNow(
+  override async compactNow(
     agent: Agent,
     signal: AbortSignal,
     sourceCommandId?: CommandId,
   ): Promise<CompactionResult | null> {
     signal.throwIfAborted()
     try {
-      return agent.runMaintenance(async (agentSignal) => {
+      return await agent.runMaintenance(async (agentSignal) => {
         const combined = AbortSignal.any([agentSignal, signal])
         try {
           combined.throwIfAborted()
+          const measured = this.ctx.tokenMeter.measure(agent.session)
           const range = selectCompactableRangeWithFreshTail(
             agent.session,
-            this.ctx.tokenMeter.measure(agent.session),
+            measured,
             0,
             this.config.freshTailCount,
           ) ?? selectCompactableRangeWithFreshTail(
             agent.session,
-            this.ctx.tokenMeter.measure(agent.session),
+            measured,
             0,
             2,
           )
@@ -556,34 +577,22 @@ export class CangjieLcmEngine extends CompactionEngine {
       const summaryResult = await this.summarizeWithPrefixCache(replayInput, target, agent, signal)
       const summaryBody = summaryPlainText(summaryResult.summary)
 
-      // Persist raw messages backfill + create immutable DAG node in lcm.db BEFORE mutating surface.
-      this.store.backfillSession(session)
-      const summaryId = this.store.createSummaryNode({
-        sessionId: session.id,
-        content: summaryBody,
-        shadowedSeqs,
-        childSummaryIds,
-      })
-      const described = this.store.describeSummary(summaryId)
-      const kind = described?.kind ?? 'leaf'
-      const depth = described?.depth ?? 0
-      const descendants = described?.descendantCount ?? shadowedSeqs.length
-
-      const framedText = [
+      // Validate shrink & surface stability BEFORE writing permanent DAG nodes to SQLite.
+      const buildFramedText = (summaryId: string, kind: string, depth: number, descendants: number): string => [
         `<lcm-summary id="${summaryId}" kind="${kind}" depth="${depth}" descendants="${descendants}" seqs="${start}-${end}">`,
         summaryBody,
         '</lcm-summary>',
         `[无损记忆提示] 以上为 DAG 折叠节点 ${summaryId}（深度 ${depth}，覆盖 ${descendants} 条明细）。若需查阅被折叠讨论的原话、精确数值或被否决草案，可随时调用 \`lcm_grep\`、\`lcm_describe\` 或 \`lcm_expand(summaryIds=["${summaryId}"])\`。`,
       ].join('\n')
 
-      const checkpointMessage: UserMessage = createUserMessage({
-        content: [{ type: 'text', text: framedText }],
+      const estKind = childSummaryIds.length > 0 ? 'condensed' : 'leaf'
+      const estCheckpointMessage: UserMessage = createUserMessage({
+        content: [{ type: 'text', text: buildFramedText('sum_0000000000000000', estKind, estKind === 'condensed' ? 1 : 0, shadowedSeqs.length) }],
         source: compactCheckpointSource(compactionId),
       })
-
-      const framedTokens = this.ctx.tokenMeter.estimateMessage(checkpointMessage)
-      if (framedTokens >= shadowedRouteTokenCount) {
-        throw new Error(`cangjie-lcm: checkpoint (${framedTokens}) did not shrink span (${shadowedRouteTokenCount})`)
+      const estFramedTokens = this.ctx.tokenMeter.estimateMessage(estCheckpointMessage)
+      if (estFramedTokens >= shadowedRouteTokenCount) {
+        throw new Error(`cangjie-lcm: checkpoint (${estFramedTokens}) did not shrink span (${shadowedRouteTokenCount})`)
       }
 
       if (options.stability === 'whole-surface') {
@@ -592,6 +601,26 @@ export class CangjieLcmEngine extends CompactionEngine {
           throw new Error('cangjie-lcm: surface changed during summarization')
         }
       }
+
+      // Persist raw messages backfill + immutable DAG node only after checks pass.
+      this.store.backfillSession(session)
+      const summaryId = this.store.createSummaryNode({
+        sessionId: session.id,
+        content: summaryBody,
+        shadowedSeqs,
+        childSummaryIds,
+      })
+      const described = this.store.describeSummary(summaryId)
+      const kind = described?.kind ?? estKind
+      const depth = described?.depth ?? 0
+      const descendants = described?.descendantCount ?? shadowedSeqs.length
+
+      const framedText = buildFramedText(summaryId, kind, depth, descendants)
+
+      const checkpointMessage: UserMessage = createUserMessage({
+        content: [{ type: 'text', text: framedText }],
+        source: compactCheckpointSource(compactionId),
+      })
 
       const summaryEvent = session.append('compaction/summary', {
         compactionId,

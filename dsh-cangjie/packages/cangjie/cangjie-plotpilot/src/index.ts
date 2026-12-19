@@ -17,6 +17,7 @@ import { PlotPilotClient, resolvePlotPilotBaseUrl } from './client.ts'
 import {
   buildConcisePlanSummary,
   commitBlueprintPlanToPlotPilot,
+  computePlanHash,
   createEmptyDraft,
   evaluatePlanReadiness,
   mergeWorldbuildingSlices,
@@ -260,14 +261,23 @@ export function apply(ctx: Context, config: PlotPilotPluginConfig = {}): void {
     pp_autopilot_control: '启动或恢复 PlotPilot 全自动写章后台引擎',
   }
 
+  const GUARDED_AUTOPILOT_ACTIONS = new Set([
+    'start',
+    'resume',
+    'accept_invocation',
+    'reject_invocation',
+    'resume_invocation',
+    'update_prompt_draft',
+  ])
+
   ctx.on('tools/pre-execute', async (exec, next): Promise<PreToolDecision> => {
     const rawAction = (exec.arguments as { action?: string } | undefined)?.action
-    const isAutopilotStart =
+    const isGuardedAutopilot =
       exec.name === 'pp_autopilot_control' &&
       rawAction !== undefined &&
-      ['start', 'resume'].includes(String(rawAction))
+      GUARDED_AUTOPILOT_ACTIONS.has(String(rawAction))
 
-    if (!GUARDED_WRITE_TOOLS.has(exec.name) && !isAutopilotStart) {
+    if (!GUARDED_WRITE_TOOLS.has(exec.name) && !isGuardedAutopilot) {
       return next()
     }
 
@@ -350,7 +360,8 @@ export function apply(ctx: Context, config: PlotPilotPluginConfig = {}): void {
         args.worldbuilding as Record<string, unknown> | undefined,
       )
 
-      const nextDraft = normalizeDraft({
+      const prevContentHash = base.version > 0 ? computePlanHash(base) : null
+      const candidate = normalizeDraft({
         ...base,
         version: base.version + 1,
         novel_id: args.novel_id,
@@ -368,6 +379,28 @@ export function apply(ctx: Context, config: PlotPilotPluginConfig = {}): void {
         ...(args.critic_verdict !== undefined ? { critic_verdict: args.critic_verdict } : {}),
         ...(args.pending_items !== undefined ? { pending_items: args.pending_items } : {}),
       }, args.novel_id)
+      // Invalidate stale critic PASS verdict whenever substantive content changes.
+      const contentChanged = prevContentHash !== null && computePlanHash(candidate) !== prevContentHash
+      const nextDraft: BlueprintPlanDraft =
+        contentChanged && args.critic_verdict === undefined && candidate.critic_verdict !== undefined
+          ? {
+              version: candidate.version,
+              updated_at: candidate.updated_at,
+              novel_id: candidate.novel_id,
+              novel_meta: candidate.novel_meta,
+              iron_rules: candidate.iron_rules,
+              worldbuilding: candidate.worldbuilding,
+              characters: candidate.characters,
+              world_settings: candidate.world_settings,
+              locations: candidate.locations,
+              timeline_notes: candidate.timeline_notes,
+              style_notes: candidate.style_notes,
+              foreshadows: candidate.foreshadows,
+              structure_nodes: candidate.structure_nodes,
+              opening_chapters: candidate.opening_chapters,
+              pending_items: candidate.pending_items,
+            }
+          : candidate
       const saved = await writeDraftToDisk(paths, nextDraft)
       return asJson({
         updated: true,
@@ -435,7 +468,7 @@ export function apply(ctx: Context, config: PlotPilotPluginConfig = {}): void {
           plan_id: `plan_${planHash.slice(0, 8)}`,
           plan_hash: planHash,
           novel_id: saved.novel_id,
-          title: `《${saved.novel_meta.title ?? saved.novel_id}》立项蓝图终稿`,
+          title: `《${(saved.novel_meta.title ?? '').trim() || saved.novel_id}》立项蓝图终稿`,
           summary: summaryText,
           draft_path: paths.jsonPath,
           counts: {
@@ -480,6 +513,9 @@ export function apply(ctx: Context, config: PlotPilotPluginConfig = {}): void {
       const { exists, draft } = await readDraftFromDisk(paths, args.novel_id)
       if (!exists) {
         throw new Error(`No staged blueprint_plan.json found for novel "${args.novel_id}"`)
+      }
+      if (!evaluatePlanReadiness(draft).critic_passed) {
+        throw new Error('Blueprint draft has not passed story_critic audit (PASS verdict missing or invalidated after edits).')
       }
       if (args.plan_hash !== undefined && args.plan_hash.length > 0 && draft.plan_hash !== args.plan_hash) {
         throw new Error(`Draft hash mismatch (expected ${args.plan_hash}, found ${draft.plan_hash}); publish updated plan first.`)
@@ -577,7 +613,23 @@ export function apply(ctx: Context, config: PlotPilotPluginConfig = {}): void {
       novel_id: { type: 'string', required: true, description: 'PlotPilot novel ID.' },
       chapter_number: { type: 'number', required: true, description: '1-based chapter number.' },
       content: { type: 'string', required: true, description: 'Complete patched chapter prose text.' },
-      micro_beats: { type: 'array', description: 'Optional updated micro-beats snapshot.', items: { type: 'object', additionalProperties: true } },
+      micro_beats: {
+        type: 'array',
+        description: 'Optional updated micro-beats snapshot matching PlotPilot ChapterMicroBeatPayload (each item requires `description`).',
+        items: {
+          type: 'object',
+          properties: {
+            description: { type: 'string', required: true, description: 'Required beat action/goal description.' },
+            target_words: { type: 'number', description: 'Optional target word count (>=0).' },
+            focus: { type: 'string', description: 'Optional focus tag (default: pacing).' },
+            location_id: { type: 'string' },
+            active_action: { type: 'string' },
+            emotion_gap: { type: 'string' },
+            forbidden_drift: { type: 'string' },
+          },
+          additionalProperties: true,
+        },
+      },
     },
     output: {
       schema: { type: 'object', additionalProperties: true },
@@ -620,7 +672,23 @@ export function apply(ctx: Context, config: PlotPilotPluginConfig = {}): void {
       novel_id: { type: 'string', required: true, description: 'PlotPilot novel ID.' },
       chapter_number: { type: 'number', required: true, description: 'Target chapter number.' },
       generation_hint: { type: 'string', required: true, description: 'Explicit positive & negative constraints injected into PlotPilot chapter context.' },
-      micro_beats: { type: 'array', description: 'Optional revised micro-beats array.', items: { type: 'object', additionalProperties: true } },
+      micro_beats: {
+        type: 'array',
+        description: 'Optional revised micro-beats array matching PlotPilot ChapterMicroBeatPayload (each item requires `description`).',
+        items: {
+          type: 'object',
+          properties: {
+            description: { type: 'string', required: true, description: 'Required beat action/goal description.' },
+            target_words: { type: 'number', description: 'Optional target word count (>=0).' },
+            focus: { type: 'string', description: 'Optional focus tag (default: pacing).' },
+            location_id: { type: 'string' },
+            active_action: { type: 'string' },
+            emotion_gap: { type: 'string' },
+            forbidden_drift: { type: 'string' },
+          },
+          additionalProperties: true,
+        },
+      },
       rollback_snapshot_id: { type: 'string', description: 'Optional snapshot_id to roll back cleanly before regenerating.' },
       trigger_autopilot_start: { type: 'boolean', description: 'If true, triggers PlotPilot autopilot start after applying constraints (default false).' },
     },
@@ -768,7 +836,9 @@ export function apply(ctx: Context, config: PlotPilotPluginConfig = {}): void {
         }
         const st = await client.getAutopilotStatus(args.novel_id, exec.signal)
         const gate = (st.review_gate as { session_id?: string } | undefined) ?? {}
-        const sid = String(st.active_invocation_session_id ?? gate.session_id ?? '').trim()
+        const sid = [st.active_invocation_session_id, gate.session_id]
+          .map(v => (typeof v === 'string' ? v.trim() : ''))
+          .find(v => v.length > 0) ?? ''
         if (!sid) throw new Error('No active ai_invocation session_id found for this novel')
         return sid
       }
@@ -825,6 +895,9 @@ export function apply(ctx: Context, config: PlotPilotPluginConfig = {}): void {
           const att = (detail.attempt as { id?: string } | undefined) ?? {}
           let dec = (detail.decision as { id?: string } | undefined) ?? {}
           let nextAction = String(detail.next_action ?? '')
+          if (sess.status !== 'awaiting_acceptance' && sess.status !== 'awaiting_commit' && sess.status !== 'completed') {
+            throw new Error(`Cannot accept invocation session ${sid} in status "${String(sess.status ?? 'unknown')}"`)
+          }
           if (sess.status === 'awaiting_acceptance') {
             const attemptId = args.attempt_id?.trim() || String(att.id ?? '').trim()
             if (!attemptId) throw new Error(`Missing attempt_id for awaiting_acceptance session ${sid}`)

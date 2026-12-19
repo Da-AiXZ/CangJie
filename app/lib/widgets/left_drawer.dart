@@ -189,6 +189,7 @@ class LeftDrawerPanel extends StatelessWidget {
                   GestureDetector(
                     behavior: HitTestBehavior.opaque,
                     onTap: () => c.toggleNovelExpanded(proj.id),
+                    onLongPress: () => _confirmDeleteNovel(context, c, proj.id, proj.title),
                     child: Padding(
                       padding: const EdgeInsets.symmetric(
                         horizontal: 18,
@@ -270,6 +271,13 @@ class LeftDrawerPanel extends StatelessWidget {
                         return GestureDetector(
                           behavior: HitTestBehavior.opaque,
                           onTap: () => c.selectConversation(conv.id),
+                          onLongPress: () => _confirmDeleteConversation(
+                            context,
+                            c,
+                            proj.id,
+                            conv.id,
+                            conv.title,
+                          ),
                           child: Container(
                             width: double.infinity,
                             padding: const EdgeInsets.fromLTRB(58, 12, 14, 12),
@@ -383,6 +391,65 @@ class LeftDrawerPanel extends StatelessWidget {
       ),
     );
   }
+
+  void _confirmDeleteNovel(
+    BuildContext context,
+    CangjieController c,
+    String novelId,
+    String title,
+  ) {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('删除小说'),
+        content: Text('确定删除《$title》及其所有本地对话记录吗？\n若已同步至 PlotPilot，将同时尝试删除对应正史库。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () {
+              Navigator.pop(ctx);
+              c.deleteNovel(novelId);
+            },
+            style: TextButton.styleFrom(foregroundColor: const Color(0xFFD9534F)),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _confirmDeleteConversation(
+    BuildContext context,
+    CangjieController c,
+    String novelId,
+    String convId,
+    String title,
+  ) {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('删除对话'),
+        content: Text('确定删除对话「$title」吗？'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () {
+              Navigator.pop(ctx);
+              c.deleteConversation(novelId, convId);
+            },
+            style: TextButton.styleFrom(foregroundColor: const Color(0xFFD9534F)),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 /// Centered blurred modal for creating a new novel.
@@ -430,8 +497,14 @@ class _CreateNovelModalState extends State<CreateNovelModal> {
             ),
           ),
           Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 24),
-            child: TweenAnimationBuilder<double>(
+            padding: EdgeInsets.fromLTRB(
+              24,
+              16,
+              24,
+              16 + MediaQuery.viewInsetsOf(context).bottom,
+            ),
+            child: SingleChildScrollView(
+              child: TweenAnimationBuilder<double>(
               tween: Tween(begin: 0.93, end: 1.0),
               duration: const Duration(milliseconds: 340),
               curve: CangjieCurves.ease,
@@ -572,6 +645,7 @@ class _CreateNovelModalState extends State<CreateNovelModal> {
                   ],
                 ),
               ),
+            ),
             ),
           ),
         ],

@@ -11,6 +11,10 @@ export const CANGJIE_SKILL_PACKS = [
   'genre-wuxianliu',
   'genre-lishi-jiakong',
   'genre-dushi-yineng',
+  'genre-naodong-guize',
+  'craft-prewrite-blueprint',
+  'craft-divergence-and-simulation',
+  'craft-character-and-pacing',
   'craft-plotpilot-protocol',
 ] as const
 

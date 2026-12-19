@@ -293,6 +293,22 @@ export class LcmStore {
     )
   }
 
+  private runInTransaction<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const result = fn()
+      this.db.exec('COMMIT')
+      return result
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK')
+      } catch {
+        // Ignore rollback error if transaction already aborted.
+      }
+      throw err
+    }
+  }
+
   /** Persist a compacted DAG summary node linking source messages and child summaries. */
   createSummaryNode(params: {
     readonly sessionId: string
@@ -300,87 +316,102 @@ export class LcmStore {
     readonly shadowedSeqs: readonly number[]
     readonly childSummaryIds: readonly string[]
   }): string {
-    const convId = this.ensureConversation(params.sessionId)
-    const now = new Date().toISOString()
-    const uniqueChildren = [...new Set(params.childSummaryIds)]
-    let maxChildDepth = -1
-    let childDescendantTotal = 0
+    return this.runInTransaction(() => {
+      const convId = this.ensureConversation(params.sessionId)
+      const now = new Date().toISOString()
+      const uniqueChildren = [...new Set(params.childSummaryIds)]
+      let maxChildDepth = -1
+      let childDescendantTotal = 0
 
-    for (const childId of uniqueChildren) {
-      const childRow = this.db
-        .prepare('SELECT depth, descendant_count FROM lcm_summaries WHERE summary_id = ?')
-        .get(childId) as { depth: number; descendant_count: number } | undefined
-      if (childRow !== undefined) {
-        if (childRow.depth > maxChildDepth) maxChildDepth = childRow.depth
-        childDescendantTotal += childRow.descendant_count + 1
+      for (const childId of uniqueChildren) {
+        const childRow = this.db
+          .prepare('SELECT depth, descendant_count FROM lcm_summaries WHERE summary_id = ?')
+          .get(childId) as { depth: number; descendant_count: number } | undefined
+        if (childRow !== undefined) {
+          if (childRow.depth > maxChildDepth) maxChildDepth = childRow.depth
+          childDescendantTotal += childRow.descendant_count + 1
+        }
       }
-    }
 
-    const kind: 'leaf' | 'condensed' = uniqueChildren.length > 0 ? 'condensed' : 'leaf'
-    const depth = kind === 'condensed' ? maxChildDepth + 1 : 0
-    const hash = createHash('sha256')
-      .update(params.sessionId)
-      .update(now)
-      .update(params.shadowedSeqs.join(','))
-      .update(params.content)
-      .update(randomUUID())
-      .digest('hex')
-      .slice(0, 16)
-    const summaryId = `sum_${hash}`
-    const tokenCount = estimateTextTokens(params.content)
+      const kind: 'leaf' | 'condensed' = uniqueChildren.length > 0 ? 'condensed' : 'leaf'
+      const depth = kind === 'condensed' ? maxChildDepth + 1 : 0
+      const hash = createHash('sha256')
+        .update(params.sessionId)
+        .update('\0')
+        .update(now)
+        .update('\0')
+        .update(params.shadowedSeqs.join(','))
+        .update('\0')
+        .update(params.content)
+        .update('\0')
+        .update(randomUUID())
+        .digest('hex')
+        .slice(0, 16)
+      const summaryId = `sum_${hash}`
+      const tokenCount = estimateTextTokens(params.content)
 
-    const seqs = params.shadowedSeqs
-    const earliestSeq = seqs.length > 0 ? Math.min(...seqs) : null
-    const latestSeq = seqs.length > 0 ? Math.max(...seqs) : null
+      const seqs = params.shadowedSeqs
+      let earliestSeq: number | null = null
+      let latestSeq: number | null = null
+      for (const seq of seqs) {
+        if (earliestSeq === null || seq < earliestSeq) earliestSeq = seq
+        if (latestSeq === null || seq > latestSeq) latestSeq = seq
+      }
 
-    const msgRows = seqs.length === 0
-      ? []
-      : (this.db
+      const msgRows: Array<{ message_id: number; seq: number }> = []
+      const CHUNK_SIZE = 500
+      for (let i = 0; i < seqs.length; i += CHUNK_SIZE) {
+        const chunk = seqs.slice(i, i + CHUNK_SIZE)
+        const batch = this.db
           .prepare(
             `SELECT message_id, seq FROM lcm_messages
-             WHERE conversation_id = ? AND seq IN (${seqs.map(() => '?').join(',')})
+             WHERE conversation_id = ? AND seq IN (${chunk.map(() => '?').join(',')})
              ORDER BY seq ASC`,
           )
-          .all(convId, ...seqs) as Array<{ message_id: number; seq: number }>)
+          .all(convId, ...chunk) as Array<{ message_id: number; seq: number }>
+        msgRows.push(...batch)
+      }
+      msgRows.sort((a, b) => a.seq - b.seq)
 
-    const descendantCount = msgRows.length + childDescendantTotal
+      const descendantCount = msgRows.length + childDescendantTotal
 
-    this.db.prepare(
-      `INSERT INTO lcm_summaries
-        (summary_id, conversation_id, kind, depth, content, token_count, descendant_count, earliest_seq, latest_seq, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      summaryId,
-      convId,
-      kind,
-      depth,
-      params.content,
-      tokenCount,
-      descendantCount,
-      earliestSeq,
-      latestSeq,
-      now,
-    )
+      this.db.prepare(
+        `INSERT INTO lcm_summaries
+          (summary_id, conversation_id, kind, depth, content, token_count, descendant_count, earliest_seq, latest_seq, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        summaryId,
+        convId,
+        kind,
+        depth,
+        params.content,
+        tokenCount,
+        descendantCount,
+        earliestSeq,
+        latestSeq,
+        now,
+      )
 
-    const insertMsg = this.db.prepare(
-      'INSERT OR IGNORE INTO lcm_summary_messages (summary_id, message_id, ordinal) VALUES (?, ?, ?)',
-    )
-    msgRows.forEach((row, index) => {
-      insertMsg.run(summaryId, row.message_id, index)
+      const insertMsg = this.db.prepare(
+        'INSERT OR IGNORE INTO lcm_summary_messages (summary_id, message_id, ordinal) VALUES (?, ?, ?)',
+      )
+      msgRows.forEach((row, index) => {
+        insertMsg.run(summaryId, row.message_id, index)
+      })
+
+      const insertParent = this.db.prepare(
+        'INSERT OR IGNORE INTO lcm_summary_parents (summary_id, parent_summary_id, ordinal) VALUES (?, ?, ?)',
+      )
+      uniqueChildren.forEach((childId, index) => {
+        insertParent.run(summaryId, childId, index)
+      })
+
+      if (this.lease.features.fts5Available) {
+        this.db.prepare('INSERT INTO lcm_summaries_fts (summary_id, content) VALUES (?, ?)').run(summaryId, params.content)
+      }
+
+      return summaryId
     })
-
-    const insertParent = this.db.prepare(
-      'INSERT OR IGNORE INTO lcm_summary_parents (summary_id, parent_summary_id, ordinal) VALUES (?, ?, ?)',
-    )
-    uniqueChildren.forEach((childId, index) => {
-      insertParent.run(summaryId, childId, index)
-    })
-
-    if (this.lease.features.fts5Available) {
-      this.db.prepare('INSERT INTO lcm_summaries_fts (summary_id, content) VALUES (?, ?)').run(summaryId, params.content)
-    }
-
-    return summaryId
   }
 
   /** Grep across archived raw messages and/or DAG summaries scoped by session, novel, or all conversations. */
@@ -399,7 +430,16 @@ export class LcmStore {
     const matches: GrepMatch[] = []
 
     const convFilter = this.buildConversationScopeClause(options)
-    const matcher = mode === 'regex' ? new RegExp(options.pattern, 'iu') : null
+    let matcher: RegExp | null = null
+    if (mode === 'regex') {
+      try {
+        matcher = new RegExp(options.pattern, 'iu')
+      } catch (err) {
+        throw new Error(`Invalid regex pattern "${options.pattern}": ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+    const containsCjk = /[\u3400-\u9fff\uf900-\ufaff]/.test(options.pattern)
+    const likePattern = `%${options.pattern.toLowerCase().replace(/[\\%_]/g, '\\$&')}%`
 
     if (scope === 'messages' || scope === 'both') {
       let rows: Array<{
@@ -410,7 +450,7 @@ export class LcmStore {
         created_at: string
         session_id: string
       }>
-      if (mode === 'full_text' && this.lease.features.fts5Available) {
+      if (mode === 'full_text' && this.lease.features.fts5Available && !containsCjk) {
         const ftsQuery = sanitizeFtsQuery(options.pattern)
         rows = this.db.prepare(
           `SELECT m.message_id, m.seq, m.role, m.content, m.created_at, c.session_id
@@ -421,6 +461,15 @@ export class LcmStore {
            ORDER BY m.message_id DESC
            LIMIT ?`,
         ).all(ftsQuery, ...convFilter.params, limit) as typeof rows
+      } else if (mode === 'full_text') {
+        rows = this.db.prepare(
+          `SELECT m.message_id, m.seq, m.role, m.content, m.created_at, c.session_id
+           FROM lcm_messages m
+           JOIN lcm_conversations c ON c.conversation_id = m.conversation_id
+           WHERE 1=1 ${convFilter.sql} AND lower(m.content) LIKE ? ESCAPE '\\'
+           ORDER BY m.message_id DESC
+           LIMIT ?`,
+        ).all(...convFilter.params, likePattern, limit) as typeof rows
       } else {
         const candidateRows = this.db.prepare(
           `SELECT m.message_id, m.seq, m.role, m.content, m.created_at, c.session_id
@@ -429,7 +478,7 @@ export class LcmStore {
            WHERE 1=1 ${convFilter.sql}
            ORDER BY m.message_id DESC
            LIMIT ?`,
-        ).all(...convFilter.params, mode === 'regex' ? 2000 : limit * 4) as Array<{
+        ).all(...convFilter.params, 2000) as Array<{
           message_id: number
           seq: number
           role: string
@@ -437,9 +486,8 @@ export class LcmStore {
           created_at: string
           session_id: string
         }>
-        const lowerNeedle = options.pattern.toLowerCase()
         rows = candidateRows
-          .filter(row => (matcher !== null ? matcher.test(row.content) : row.content.toLowerCase().includes(lowerNeedle)))
+          .filter(row => matcher!.test(row.content))
           .slice(0, limit)
       }
       for (const row of rows) {
@@ -458,24 +506,37 @@ export class LcmStore {
     if (scope === 'summaries' || scope === 'both') {
       const remaining = limit - matches.length
       if (remaining > 0) {
-        const rows = this.db.prepare(
-          `SELECT s.summary_id, s.depth, s.content, s.created_at, c.session_id
-           FROM lcm_summaries s
-           JOIN lcm_conversations c ON c.conversation_id = s.conversation_id
-           WHERE 1=1 ${convFilter.sql}
-           ORDER BY s.created_at DESC
-           LIMIT 500`,
-        ).all(...convFilter.params) as Array<{
-          summary_id: string
-          depth: number
-          content: string
-          created_at: string
-          session_id: string
-        }>
-        const lowerNeedle = options.pattern.toLowerCase()
-        const filtered = rows
-          .filter(row => (matcher !== null ? matcher.test(row.content) : row.content.toLowerCase().includes(lowerNeedle)))
-          .slice(0, remaining)
+        const filtered = mode === 'full_text'
+          ? (this.db.prepare(
+              `SELECT s.summary_id, s.depth, s.content, s.created_at, c.session_id
+               FROM lcm_summaries s
+               JOIN lcm_conversations c ON c.conversation_id = s.conversation_id
+               WHERE 1=1 ${convFilter.sql} AND lower(s.content) LIKE ? ESCAPE '\\'
+               ORDER BY s.created_at DESC
+               LIMIT ?`,
+            ).all(...convFilter.params, likePattern, remaining) as Array<{
+              summary_id: string
+              depth: number
+              content: string
+              created_at: string
+              session_id: string
+            }>)
+          : (this.db.prepare(
+              `SELECT s.summary_id, s.depth, s.content, s.created_at, c.session_id
+               FROM lcm_summaries s
+               JOIN lcm_conversations c ON c.conversation_id = s.conversation_id
+               WHERE 1=1 ${convFilter.sql}
+               ORDER BY s.created_at DESC
+               LIMIT 500`,
+            ).all(...convFilter.params) as Array<{
+              summary_id: string
+              depth: number
+              content: string
+              created_at: string
+              session_id: string
+            }>)
+              .filter(row => matcher!.test(row.content))
+              .slice(0, remaining)
         for (const row of filtered) {
           matches.push({
             matchType: 'summary',
@@ -556,6 +617,7 @@ export class LcmStore {
     if (seeds.length === 0 && options.query !== undefined && options.query.trim().length > 0) {
       const found = this.grep({
         pattern: options.query,
+        mode: 'full_text',
         scope: 'summaries',
         ...(options.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
         limit: 5,
@@ -564,6 +626,7 @@ export class LcmStore {
     }
 
     const visited = new Set<string>()
+    const expandedIds: string[] = []
     const expansions: ExpandSummaryNode[] = []
     let totalTokens = 0
     let truncated = false
@@ -620,6 +683,7 @@ export class LcmStore {
         }
       }
 
+      expandedIds.push(row.summary_id)
       expansions.push({
         summaryId: row.summary_id,
         kind: row.kind,
@@ -646,7 +710,7 @@ export class LcmStore {
 
     return {
       expansions,
-      citedSummaryIds: [...visited],
+      citedSummaryIds: expandedIds,
       totalTokens,
       truncated,
     }
@@ -654,22 +718,24 @@ export class LcmStore {
 
   /** Bind a chat session to a `novelId` so ledger updates sync across conversations. */
   bindSessionNovel(sessionId: string, novelId: string, novelTitle?: string): NovelBinding {
-    const now = new Date().toISOString()
-    this.db.prepare(
-      `INSERT INTO ledger_session_bindings (session_id, novel_id, novel_title, updated_at)
-       VALUES (?, ?, ?, ?)
-       ON CONFLICT(session_id) DO UPDATE SET
-         novel_id = excluded.novel_id,
-         novel_title = COALESCE(excluded.novel_title, ledger_session_bindings.novel_title),
-         updated_at = excluded.updated_at`,
-    ).run(sessionId, novelId, novelTitle ?? null, now)
-    this.ensureConversation(sessionId, novelId, novelTitle)
-    return {
-      sessionId,
-      novelId,
-      ...(novelTitle !== undefined ? { novelTitle } : {}),
-      updatedAt: now,
-    }
+    return this.runInTransaction(() => {
+      const now = new Date().toISOString()
+      this.db.prepare(
+        `INSERT INTO ledger_session_bindings (session_id, novel_id, novel_title, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(session_id) DO UPDATE SET
+           novel_id = excluded.novel_id,
+           novel_title = COALESCE(excluded.novel_title, ledger_session_bindings.novel_title),
+           updated_at = excluded.updated_at`,
+      ).run(sessionId, novelId, novelTitle ?? null, now)
+      this.ensureConversation(sessionId, novelId, novelTitle)
+      return {
+        sessionId,
+        novelId,
+        ...(novelTitle !== undefined ? { novelTitle } : {}),
+        updatedAt: now,
+      }
+    })
   }
 
   /** Read the current novel binding for `sessionId`, if bound. */
@@ -697,88 +763,90 @@ export class LcmStore {
     readonly sessionId?: string
     readonly turn?: number
   }): LedgerSnapshot {
-    const now = new Date().toISOString()
-    const cleanTopic = params.topicKey.trim() || 'general'
-    const entryType: 'iron_rule' | 'anchor' | 'iteration' | 'rejection' =
-      params.action === 'reject'
-        ? 'rejection'
-        : params.action === 'update_iteration'
-          ? 'iteration'
-          : params.action === 'confirm_iron_rule' || params.action === 'retire_iron_rule'
+    return this.runInTransaction(() => {
+      const now = new Date().toISOString()
+      const cleanTopic = params.topicKey.trim() || 'general'
+      const entryType: 'iron_rule' | 'anchor' | 'iteration' | 'rejection' =
+        params.action === 'reject'
+          ? 'rejection'
+          : params.action === 'update_iteration'
+            ? 'iteration'
+            : params.action === 'confirm_iron_rule' || params.action === 'retire_iron_rule'
+              ? 'iron_rule'
+              : 'anchor'
+
+      if (params.action === 'retire_anchor' || params.action === 'retire_iron_rule') {
+        const targetType = params.action === 'retire_iron_rule' ? 'iron_rule' : 'anchor'
+        this.db.prepare(
+          `UPDATE ledger_entries SET active = 0, status = 'retired', updated_at = ?
+           WHERE novel_id = ? AND topic_key = ? AND entry_type = ?`,
+        ).run(now, params.novelId, cleanTopic, targetType)
+      } else if (entryType === 'rejection') {
+        const id = `rej_${createHash('sha256').update(JSON.stringify([params.novelId, cleanTopic, params.summary.trim()])).digest('hex').slice(0, 12)}`
+        this.db.prepare(
+          `INSERT INTO ledger_entries
+            (id, novel_id, entry_type, topic_key, version, status, summary, reason, source_session_id, source_turn, active, updated_at)
+           VALUES (?, ?, 'rejection', ?, 1, 'rejected', ?, ?, ?, ?, 1, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             reason = excluded.reason,
+             source_session_id = COALESCE(excluded.source_session_id, ledger_entries.source_session_id),
+             source_turn = COALESCE(excluded.source_turn, ledger_entries.source_turn),
+             active = 1,
+             updated_at = excluded.updated_at`,
+        ).run(
+          id,
+          params.novelId,
+          cleanTopic,
+          params.summary.trim(),
+          (params.reason ?? '用户否决').trim(),
+          params.sessionId ?? null,
+          params.turn ?? null,
+          now,
+        )
+      } else {
+        const existing = this.db.prepare(
+          'SELECT id, version FROM ledger_entries WHERE novel_id = ? AND entry_type = ? AND topic_key = ? LIMIT 1',
+        ).get(params.novelId, entryType, cleanTopic) as { id: string; version: number } | undefined
+        const nextVer = params.version ?? (existing !== undefined ? existing.version + 1 : 1)
+        const id = existing?.id ?? `${entryType}_${createHash('sha256').update(JSON.stringify([params.novelId, entryType, cleanTopic])).digest('hex').slice(0, 12)}`
+        const status =
+          entryType === 'iron_rule'
             ? 'iron_rule'
-            : 'anchor'
+            : entryType === 'anchor'
+              ? 'confirmed'
+              : `draft_v${nextVer}`
+        this.db.prepare(
+          `INSERT INTO ledger_entries
+            (id, novel_id, entry_type, topic_key, version, status, summary, reason, source_session_id, source_turn, active, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             version = excluded.version,
+             status = excluded.status,
+             summary = excluded.summary,
+             reason = excluded.reason,
+             source_session_id = COALESCE(excluded.source_session_id, ledger_entries.source_session_id),
+             source_turn = COALESCE(excluded.source_turn, ledger_entries.source_turn),
+             active = 1,
+             updated_at = excluded.updated_at`,
+        ).run(
+          id,
+          params.novelId,
+          entryType,
+          cleanTopic,
+          nextVer,
+          status,
+          params.summary.trim(),
+          (params.reason ?? '').trim(),
+          params.sessionId ?? null,
+          params.turn ?? null,
+          now,
+        )
+      }
 
-    if (params.action === 'retire_anchor' || params.action === 'retire_iron_rule') {
-      const targetType = params.action === 'retire_iron_rule' ? 'iron_rule' : 'anchor'
-      this.db.prepare(
-        `UPDATE ledger_entries SET active = 0, status = 'retired', updated_at = ?
-         WHERE novel_id = ? AND topic_key = ? AND entry_type = ?`,
-      ).run(now, params.novelId, cleanTopic, targetType)
-    } else if (entryType === 'rejection') {
-      const id = `rej_${createHash('sha256').update(params.novelId).update(cleanTopic).update(params.summary).digest('hex').slice(0, 12)}`
-      this.db.prepare(
-        `INSERT INTO ledger_entries
-          (id, novel_id, entry_type, topic_key, version, status, summary, reason, source_session_id, source_turn, active, updated_at)
-         VALUES (?, ?, 'rejection', ?, 1, 'rejected', ?, ?, ?, ?, 1, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           reason = excluded.reason,
-           source_session_id = COALESCE(excluded.source_session_id, ledger_entries.source_session_id),
-           source_turn = COALESCE(excluded.source_turn, ledger_entries.source_turn),
-           active = 1,
-           updated_at = excluded.updated_at`,
-      ).run(
-        id,
-        params.novelId,
-        cleanTopic,
-        params.summary.trim(),
-        (params.reason ?? '用户否决').trim(),
-        params.sessionId ?? null,
-        params.turn ?? null,
-        now,
-      )
-    } else {
-      const existing = this.db.prepare(
-        'SELECT id, version FROM ledger_entries WHERE novel_id = ? AND entry_type = ? AND topic_key = ? LIMIT 1',
-      ).get(params.novelId, entryType, cleanTopic) as { id: string; version: number } | undefined
-      const nextVer = params.version ?? (existing !== undefined ? existing.version + 1 : 1)
-      const id = existing?.id ?? `${entryType}_${createHash('sha256').update(params.novelId).update(cleanTopic).digest('hex').slice(0, 12)}`
-      const status =
-        entryType === 'iron_rule'
-          ? 'iron_rule'
-          : entryType === 'anchor'
-            ? 'confirmed'
-            : `draft_v${nextVer}`
-      this.db.prepare(
-        `INSERT INTO ledger_entries
-          (id, novel_id, entry_type, topic_key, version, status, summary, reason, source_session_id, source_turn, active, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           version = excluded.version,
-           status = excluded.status,
-           summary = excluded.summary,
-           reason = excluded.reason,
-           source_session_id = COALESCE(excluded.source_session_id, ledger_entries.source_session_id),
-           source_turn = COALESCE(excluded.source_turn, ledger_entries.source_turn),
-           active = 1,
-           updated_at = excluded.updated_at`,
-      ).run(
-        id,
-        params.novelId,
-        entryType,
-        cleanTopic,
-        nextVer,
-        status,
-        params.summary.trim(),
-        (params.reason ?? '').trim(),
-        params.sessionId ?? null,
-        params.turn ?? null,
-        now,
-      )
-    }
+      this.bumpLedgerVersion(params.novelId, now)
 
-    this.bumpLedgerVersion(params.novelId, now)
-
-    return this.queryLedger(params.novelId)
+      return this.queryLedger(params.novelId)
+    })
   }
 
   private bumpLedgerVersion(novelId: string, now = new Date().toISOString()): void {
@@ -824,22 +892,24 @@ export class LcmStore {
     readonly pending: readonly string[]
     readonly rejected?: readonly string[]
   }): LedgerSnapshot {
-    const now = new Date().toISOString()
-    const payload = {
-      locked: params.locked.map(s => s.trim()).filter(Boolean),
-      pending: params.pending.map(s => s.trim()).filter(Boolean),
-      rejected: (params.rejected ?? []).map(s => s.trim()).filter(Boolean),
-    }
-    this.db.prepare(
-      `INSERT INTO ledger_spec_boards (novel_id, current_stage, board_json, updated_at)
-       VALUES (?, ?, ?, ?)
-       ON CONFLICT(novel_id) DO UPDATE SET
-         current_stage = excluded.current_stage,
-         board_json = excluded.board_json,
-         updated_at = excluded.updated_at`,
-    ).run(params.novelId, params.currentStage, JSON.stringify(payload), now)
-    this.bumpLedgerVersion(params.novelId, now)
-    return this.queryLedger(params.novelId)
+    return this.runInTransaction(() => {
+      const now = new Date().toISOString()
+      const payload = {
+        locked: params.locked.map(s => s.trim()).filter(Boolean),
+        pending: params.pending.map(s => s.trim()).filter(Boolean),
+        rejected: (params.rejected ?? []).map(s => s.trim()).filter(Boolean),
+      }
+      this.db.prepare(
+        `INSERT INTO ledger_spec_boards (novel_id, current_stage, board_json, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(novel_id) DO UPDATE SET
+           current_stage = excluded.current_stage,
+           board_json = excluded.board_json,
+           updated_at = excluded.updated_at`,
+      ).run(params.novelId, params.currentStage, JSON.stringify(payload), now)
+      this.bumpLedgerVersion(params.novelId, now)
+      return this.queryLedger(params.novelId)
+    })
   }
 
   /** Read current ledger version (`0` when novel has no ledger entries yet). */
@@ -874,8 +944,13 @@ export class LcmStore {
   formatLedgerInjectionText(novelId: string): string | null {
     const snap = this.queryLedger(novelId, false)
     if (snap.ledgerVersion === 0 && snap.specBoard === null) return null
+    const escapedNovelId = snap.novelId
+      .replace(/&/g, '&amp;')
+      .replace(/"/g, '&quot;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
     const lines: string[] = [
-      `<cangjie-novel-ledger novel_id="${snap.novelId}" version="${snap.ledgerVersion}">`,
+      `<cangjie-novel-ledger novel_id="${escapedNovelId}" version="${snap.ledgerVersion}">`,
       '【跨会话不可变小说决策与否决账本】以下铁律、锚点与否决记录在多次压缩与切换新对话后依然有效，取代此前旧草案：',
     ]
     if (snap.ironRules.length > 0) {

@@ -1082,7 +1082,7 @@ void main() {
         final payload = (body['payload'] as Map?)?.cast<String, dynamic>() ?? const {};
         final params = (payload['args'] as Map?)?.cast<String, dynamic>() ?? const {};
         dynamic value = const {};
-        if (method == 'providers/configurable') {
+        if (method == 'llm/listConfigurableProviders') {
           value = [
             {'provider': 'deepseek-official', 'settingsNs': 'llm-deepseek', 'settingsPath': ['providers', 'ds']},
           ];
@@ -1288,6 +1288,7 @@ void main() {
       'GET /api/v1/bible/novels/p_test/bible',
       'POST /api/v1/bible/novels/p_test/bible',
       'PUT /api/v1/bible/novels/p_test/bible',
+      'GET /api/v1/novels/p_test/foreshadow-ledger',
       'POST /api/v1/novels/p_test/foreshadow-ledger',
       'GET /api/v1/novels/p_test/structure',
       'POST /api/v1/novels/p_test/structure/nodes',
@@ -1345,5 +1346,143 @@ void main() {
       PlotPilotClient.normalizeWorldSettingType('秘境location'),
       'location',
     );
+  });
+
+  test('preserves custom DeepSeek proxy URL, maps kimi/glm/minimax active_profile_id, unwraps nested triples, and deduplicates nested structure children', () async {
+    // 1. Custom DeepSeek proxy must NOT route to deepseek-official
+    final proxyDs = ProviderConfig(
+      id: 'deepseek',
+      name: 'DeepSeek Proxy',
+      protocol: 'openai',
+      apiKey: 'sk-proxy',
+      baseUrl: 'https://proxy.example.com/v1',
+      models: [ProviderModelSpec(id: 'deepseek-flash')],
+    );
+    expect(
+      LiveCangjieGateway.resolveProviderAndModel([proxyDs], 'deepseek-flash'),
+      ('deepseek', 'deepseek-flash'),
+    );
+
+    // 2. Built-in pi-ai providers (kimi / glm / minimax) must keep original cj_<id> in PlotPilot payload
+    final kimi = ProviderConfig(
+      id: 'kimi',
+      name: 'Kimi',
+      protocol: 'openai',
+      apiKey: 'sk-kimi',
+      baseUrl: 'https://api.moonshot.cn/v1',
+      models: [ProviderModelSpec(id: 'moonshot-v1-8k'), ProviderModelSpec(id: 'kimi-k2')],
+    );
+    final payload = LiveCangjieGateway.buildPlotPilotLlmControlPayload(
+      providers: [kimi],
+      routing: RoleModelRouting(writerModel: 'kimi-k2'),
+    );
+    expect(payload['active_profile_id'], 'cj_kimi');
+    final profiles = (payload['profiles'] as List).cast<Map<String, dynamic>>();
+    expect(profiles.first['model'], 'kimi-k2');
+
+    // 3. PlotPilotClient listTriples unwraps data.triples & commitBlueprintPlan deduplicates nested children + respects autoApprove
+    final calls = <String>[];
+    bool? autoApproveSent;
+    final ppServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => ppServer.close(force: true));
+    ppServer.listen((req) async {
+      final path = req.uri.path;
+      calls.add('${req.method} $path');
+      req.response.headers.contentType = ContentType.json;
+      if (req.method == 'GET' && path.endsWith('/triples')) {
+        req.response.write(jsonEncode({
+          'success': true,
+          'data': {
+            'total': 1,
+            'triples': [{'id': 't1', 'subject': '甲', 'predicate': '克制', 'object': '乙'}],
+          },
+        }));
+      } else if (req.method == 'PATCH' && path.endsWith('/auto-approve-mode')) {
+        final b = jsonDecode(await utf8.decoder.bind(req).join()) as Map<String, dynamic>;
+        autoApproveSent = b['auto_approve_mode'] as bool?;
+        req.response.write('{}');
+      } else if (req.method == 'GET' && path.endsWith('/structure')) {
+        req.response.write(jsonEncode({
+          'tree': {
+            'nodes': [
+              {
+                'id': 'vol_1', 'node_type': 'volume', 'number': 1, 'title': 'V1',
+                'children': [
+                  {
+                    'id': 'act_1', 'node_type': 'act', 'number': 1, 'title': 'A1',
+                    'children': [
+                      {'id': 'ch_1', 'node_type': 'chapter', 'number': 1, 'title': 'C1', 'children': []},
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        }));
+      } else if (req.method == 'GET' && path.endsWith('/foreshadow-ledger')) {
+        req.response.write(jsonEncode([{'entry_id': 'fsh_1'}]));
+      } else if (req.method == 'POST' && path.endsWith('/snapshots')) {
+        req.response.statusCode = 201;
+        req.response.write(jsonEncode({'snapshot_id': 'snap_1'}));
+      } else {
+        req.response.write(jsonEncode({'id': 'n_test'}));
+      }
+      await req.response.close();
+    });
+    final pp = PlotPilotClient(baseUrl: 'http://127.0.0.1:${ppServer.port}');
+    addTearDown(pp.dispose);
+
+    final triples = await pp.listTriples('n_test');
+    expect(triples, hasLength(1));
+    expect(triples.first['subject'], '甲');
+
+    await pp.commitBlueprintPlan({
+      'novel_id': 'n_test',
+      'novel_meta': {'title': '测试', 'premise': '前提'},
+      'characters': [{'name': '甲', 'description': '主角'}],
+      'foreshadows': [{'entry_id': 'fsh_1', 'chapter': 1, 'question': '已埋'}],
+      'structure_nodes': [
+        {'node_type': 'volume', 'number': 1, 'title': 'V1'},
+        {'node_type': 'act', 'number': 1, 'title': 'A1', 'parent_number': 1},
+      ],
+      'opening_chapters': [{'chapter_number': 1, 'title': 'C1'}],
+    }, autoApprove: false);
+    expect(autoApproveSent, isFalse);
+    expect(calls.where((c) => c == 'POST /api/v1/novels/n_test/structure/nodes'), isEmpty);
+    expect(calls.where((c) => c == 'POST /api/v1/novels/n_test/foreshadow-ledger'), isEmpty);
+
+    // 4. DshClient handles non-JSON 500 cleanly without FormatException & clears cookie on 401
+    final errServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => errServer.close(force: true));
+    var rpcStatus = 500;
+    errServer.listen((req) async {
+      final path = req.uri.path;
+      if (path == '/connect') {
+        req.response.headers.add(HttpHeaders.setCookieHeader, 'dsh=abc; Path=/');
+        req.response.statusCode = 200;
+        await req.response.close();
+      } else if (path == '/api/remote.mux' && WebSocketTransformer.isUpgradeRequest(req)) {
+        final ws = await WebSocketTransformer.upgrade(req);
+        ws.listen((_) {});
+      } else {
+        req.response.statusCode = rpcStatus;
+        req.response.write('<html>bad gateway</html>');
+        await req.response.close();
+      }
+    });
+    final dsh = DshClient(baseUrl: 'http://127.0.0.1:${errServer.port}');
+    addTearDown(dsh.dispose);
+    await dsh.connect('tok');
+    await expectLater(
+      dsh.rpc('session/list', {}),
+      throwsA(isA<DshRpcException>().having((e) => e.code, 'code', 'http/500')),
+    );
+    expect(dsh.isConnected, isTrue);
+    rpcStatus = 401;
+    await expectLater(
+      dsh.rpc('session/list', {}),
+      throwsA(isA<DshRpcException>().having((e) => e.code, 'code', 'http/401')),
+    );
+    expect(dsh.isConnected, isFalse);
   });
 }

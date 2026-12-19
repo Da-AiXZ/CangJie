@@ -45,7 +45,8 @@ class AntiAIAuditor:
     """Anti-AI 审计服务。"""
 
     SEVERITY_WEIGHTS = {"critical": 3.0, "warning": 1.0, "info": 0.3}
-    ASSESSMENT_THRESHOLDS = [(5.0, "严重"), (3.0, "中等"), (1.0, "轻微"), (0.0, "纯净")]
+    # severity_score 口径为 (raw_score / 千字) * 10（上限 100），阈值需与 0-100 量纲对齐
+    ASSESSMENT_THRESHOLDS = [(50.0, "严重"), (25.0, "中等"), (8.0, "轻微"), (0.0, "纯净")]
 
     def scan_chapter(self, chapter_id: str, content: str) -> AntiAIAuditReport:
         """对章节进行 Anti-AI 审计。"""

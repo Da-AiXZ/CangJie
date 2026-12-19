@@ -291,7 +291,34 @@ class PipelineSnapshotsPage extends StatelessWidget {
                       Row(
                         children: [
                           OutlinedButton(
-                            onPressed: () => c.rollbackToSnapshot(snap),
+                            onPressed: () async {
+                              final confirmed = await showDialog<bool>(
+                                context: context,
+                                builder: (ctx) => AlertDialog(
+                                  title: const Text('确认回滚快照？'),
+                                  content: Text(
+                                    '即将回滚至「${snap.label}」（第 ${snap.chapterNumber} 章），该节点之后的章节与进度可能被清理。',
+                                  ),
+                                  actions: [
+                                    TextButton(
+                                      onPressed: () => Navigator.pop(ctx, false),
+                                      child: const Text('取消'),
+                                    ),
+                                    ElevatedButton(
+                                      onPressed: () => Navigator.pop(ctx, true),
+                                      style: ElevatedButton.styleFrom(
+                                        backgroundColor: CangjieColors.darkBtn,
+                                        foregroundColor: Colors.white,
+                                      ),
+                                      child: const Text('确认回滚'),
+                                    ),
+                                  ],
+                                ),
+                              );
+                              if (confirmed == true) {
+                                c.rollbackToSnapshot(snap);
+                              }
+                            },
                             style: OutlinedButton.styleFrom(
                               foregroundColor: CangjieColors.t1,
                               side: const BorderSide(
