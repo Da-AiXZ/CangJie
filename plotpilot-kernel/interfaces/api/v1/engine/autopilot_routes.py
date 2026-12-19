@@ -1387,7 +1387,13 @@ class StartRequest(BaseModel):
         default=9999,
         ge=1,
         le=9999,
-        description="保护上限，默认几乎无限制，由 target_chapters 控制实际完成点",
+        description="累计保护上限，默认几乎无限制，由 target_chapters 控制实际完成点；若大于 0 且 <= 当前已完成章数则兼容按增量处理",
+    )
+    batch_chapters: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=9999,
+        description="本轮增量写作章数（语义明确：从当前已完成章数起再写 N 章，优先级高于 max_auto_chapters）",
     )
     target_chapters: Optional[int] = Field(
         default=None,
@@ -1489,6 +1495,49 @@ async def start_autopilot(novel_id: str, body: StartRequest = StartRequest()):
     if body.target_words_per_chapter is not None:
         resolved_twpc = _clamp_autopilot_words_per_chapter(body.target_words_per_chapter)
 
+    def _count_completed_sync() -> int:
+        conn = _open_sqlite_diagnostic_connection(get_db_path())
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM chapters WHERE novel_id = ? AND status = 'completed'",
+                (novel_id,),
+            ).fetchone()
+            return int(row[0] or 0) if row else 0
+        finally:
+            conn.close()
+
+    try:
+        completed_now = await asyncio.wait_for(
+            loop.run_in_executor(_SSE_THREAD_POOL, _count_completed_sync),
+            timeout=runtime_settings.db_read_timeout_seconds,
+        )
+    except Exception:
+        if shared and shared.get("_cached_completed_chapters") is not None:
+            try:
+                completed_now = max(0, int(shared.get("_cached_completed_chapters") or 0))
+            except (TypeError, ValueError):
+                completed_now = 0
+        else:
+            completed_now = 0
+
+    if body.batch_chapters is not None:
+        resolved_max_auto = min(9999, completed_now + int(body.batch_chapters))
+    elif body.max_auto_chapters is not None:
+        req_max = int(body.max_auto_chapters)
+        if completed_now > 0 and req_max <= completed_now:
+            resolved_max_auto = min(9999, completed_now + req_max)
+            logger.info(
+                "autopilot start: novel=%s 已完成 %d 章，将 max_auto_chapters=%d 兼容转换为本轮累计上限 %d",
+                novel_id,
+                completed_now,
+                req_max,
+                resolved_max_auto,
+            )
+        else:
+            resolved_max_auto = req_max
+    else:
+        resolved_max_auto = 9999
+
     # ── 第二步：立即写入共享内存（前端立即可见）──
     try:
         from interfaces.runtime_state import update_shared_novel_state
@@ -1501,7 +1550,7 @@ async def start_autopilot(novel_id: str, body: StartRequest = StartRequest()):
             consecutive_error_count=0,
             target_chapters=resolved_tc,
             target_words_per_chapter=resolved_twpc,
-            max_auto_chapters=body.max_auto_chapters if body.max_auto_chapters is not None else 9999,
+            max_auto_chapters=resolved_max_auto,
             needs_review=False,
             requires_ai_review=False,
             has_active_invocation=False,
@@ -1526,24 +1575,21 @@ async def start_autopilot(novel_id: str, body: StartRequest = StartRequest()):
 
     # ── 第三步：持久化到 DB（await：确保守护进程 wake 时已能读到正确目标字数）──
     def _start_persist_sync():
-        """线程池中执行：DB 读取 + 写入"""
-        try:
-            result = _persist_autopilot_running_sync(
-                novel_id,
-                max_auto_chapters=body.max_auto_chapters if body.max_auto_chapters is not None else 9999,
-                target_chapters=resolved_tc,
-                target_words_per_chapter=resolved_twpc,
-            )
-            logger.info(
-                "autopilot start: novel_id=%s persisted RUNNING (DB) tc=%s twpc=%s",
-                novel_id,
-                resolved_tc,
-                resolved_twpc,
-            )
-            return result
-        except Exception as e:
-            logger.warning("autopilot start DB 持久化失败（共享内存已生效）: %s", e)
-            return {"decision": None, "run_epoch": None}
+        """线程池中执行：DB 读取 + 写入（失败时抛出，禁止静默返回 200）"""
+        result = _persist_autopilot_running_sync(
+            novel_id,
+            max_auto_chapters=resolved_max_auto,
+            target_chapters=resolved_tc,
+            target_words_per_chapter=resolved_twpc,
+        )
+        logger.info(
+            "autopilot start: novel_id=%s persisted RUNNING (DB) tc=%s twpc=%s max_auto=%s",
+            novel_id,
+            resolved_tc,
+            resolved_twpc,
+            resolved_max_auto,
+        )
+        return result
 
     persist_result = {"decision": None, "run_epoch": None}
     try:
@@ -1551,8 +1597,14 @@ async def start_autopilot(novel_id: str, body: StartRequest = StartRequest()):
             loop.run_in_executor(_SSE_THREAD_POOL, _start_persist_sync),
             timeout=runtime_settings.db_persist_timeout_seconds,
         )
-    except asyncio.TimeoutError:
-        logger.warning("autopilot start DB 持久化超时 novel=%s（IPC 仍将发送）", novel_id)
+    except Exception as e:
+        logger.warning("autopilot start DB 持久化失败 novel=%s: %s", novel_id, e)
+        try:
+            from interfaces.runtime_state import update_shared_novel_state
+            update_shared_novel_state(novel_id, autopilot_status="stopped")
+        except Exception:
+            pass
+        raise HTTPException(status_code=503, detail=f"数据库繁忙，启动未落盘，请稍后重试: {e}") from e
 
     decision = (persist_result or {}).get("decision")
     run_epoch = (persist_result or {}).get("run_epoch")
@@ -1582,11 +1634,12 @@ async def start_autopilot(novel_id: str, body: StartRequest = StartRequest()):
 
     return {
         "success": True,
-        "message": f"自动驾驶已启动，目标 {resolved_tc} 章 × {resolved_twpc} 字/章（保护上限 {body.max_auto_chapters} 章）",
+        "message": f"自动驾驶已启动，目标 {resolved_tc} 章 × {resolved_twpc} 字/章（本轮停止上限：第 {resolved_max_auto} 章）",
         "autopilot_status": "running",
         "current_stage": next_stage,
         "target_chapters": resolved_tc,
         "target_words_per_chapter": resolved_twpc,
+        "max_auto_chapters": resolved_max_auto,
         "autopilot_run_epoch": run_epoch,
         "recovery_reason": getattr(decision, "reason", None) if decision is not None else None,
     }

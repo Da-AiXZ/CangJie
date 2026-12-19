@@ -309,6 +309,14 @@ class NovelService:
                     "chapter_bridges",
                     "chapter_guardrail_snapshots",
                     "anti_ai_audits",
+                    "engine_traces",
+                    "governance_events",
+                    "governance_reports",
+                    "memory_atoms",
+                    "narrative_contracts",
+                    "narrative_entities",
+                    "novel_checkpoints",
+                    "novel_branches",
                 ):
                     try:
                         db.execute(f"DELETE FROM {tbl} WHERE novel_id = ?", (novel_id,))

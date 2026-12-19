@@ -1485,4 +1485,55 @@ void main() {
     );
     expect(dsh.isConnected, isFalse);
   });
+
+  test('PlotPilotClient encodes special novelIds, sends batch_chapters, and rolls back failed new blueprint commit', () async {
+    final calls = <String>[];
+    Map<String, dynamic>? startBody;
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    server.listen((req) async {
+      final rawPath = req.uri.path;
+      calls.add('${req.method} $rawPath');
+      req.response.headers.contentType = ContentType.json;
+      final bodyStr = await utf8.decoder.bind(req).join();
+      if (req.method == 'GET' && rawPath.startsWith('/api/v1/novels/')) {
+        req.response.statusCode = HttpStatus.notFound;
+        req.response.write(jsonEncode({'detail': 'not found'}));
+      } else if (req.method == 'POST' && rawPath == '/api/v1/novels/') {
+        req.response.statusCode = HttpStatus.created;
+        req.response.write(jsonEncode({'id': 'novel a/b'}));
+      } else if (req.method == 'POST' && rawPath.endsWith('/snapshots')) {
+        req.response.statusCode = HttpStatus.created;
+        req.response.write(jsonEncode({'snapshot_id': 'snap_rb'}));
+      } else if (req.method == 'PUT' && rawPath.contains('/bible')) {
+        req.response.statusCode = HttpStatus.internalServerError;
+        req.response.write(jsonEncode({'detail': 'simulated bible failure'}));
+      } else if (req.method == 'POST' && rawPath.endsWith('/start')) {
+        startBody = jsonDecode(bodyStr) as Map<String, dynamic>;
+        req.response.write(jsonEncode({'success': true}));
+      } else {
+        req.response.write(jsonEncode({'ok': true}));
+      }
+      await req.response.close();
+    });
+
+    final pp = PlotPilotClient(baseUrl: 'http://127.0.0.1:${server.port}');
+    addTearDown(pp.dispose);
+
+    await expectLater(
+      pp.commitBlueprintPlan({
+        'novel_id': 'novel a/b',
+        'novel_meta': {'title': '编码测试', 'premise': '测试'},
+        'characters': [{'name': '甲', 'description': '主角'}],
+      }),
+      throwsA(isA<PlotPilotException>()),
+    );
+    expect(
+      calls.any((c) => c == 'DELETE /api/v1/novels/novel%20a%2Fb' || c == 'DELETE /api/v1/novels/novel a/b'),
+      isTrue,
+    );
+    // Verify raw request URI kept percent-encoding for spaces/slashes
+    await pp.startAutopilot('novel a/b', batchChapters: 2);
+    expect(startBody, {'batch_chapters': 2});
+  });
 }

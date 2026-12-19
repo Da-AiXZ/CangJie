@@ -155,6 +155,27 @@ def build_daemon():
         except Exception as e:
             logger.warning(f"UnifiedCheckpointService 初始化失败: {e}")
 
+        prop_lifecycle_syncer = None
+        try:
+            from interfaces.api.dependencies import _get_prop_lifecycle_syncer_safe
+            prop_lifecycle_syncer = _get_prop_lifecycle_syncer_safe()
+        except Exception as e:
+            logger.warning(f"PropLifecycleSyncer 初始化失败: {e}")
+
+        evolution_snapshot_svc = None
+        try:
+            from interfaces.api.dependencies import get_evolution_snapshot_service
+            evolution_snapshot_svc = get_evolution_snapshot_service()
+        except Exception as e:
+            logger.warning(f"EvolutionSnapshotService 初始化失败: {e}")
+
+        character_narrative_kernel = None
+        try:
+            from interfaces.api.dependencies import get_character_narrative_kernel
+            character_narrative_kernel = get_character_narrative_kernel()
+        except Exception as e:
+            logger.warning(f"CharacterNarrativeKernel 初始化失败: {e}")
+
         aftermath_pipeline = ChapterAftermathPipeline(
             knowledge_service=get_knowledge_service(),
             chapter_indexing_service=get_chapter_indexing_service(),
@@ -171,6 +192,9 @@ def build_daemon():
             debt_repository=debt_repo,
             bible_repository=bible_repo,
             unified_checkpoint_service=unified_checkpoint_svc,
+            prop_lifecycle_syncer=prop_lifecycle_syncer,
+            evolution_snapshot_service=evolution_snapshot_svc,
+            character_narrative_kernel=character_narrative_kernel,
         )
         logger.info("ChapterAftermathPipeline 已注入（叙事/向量/文风/KG；三元组/伏笔/故事线/张力/对话/因果边/人物状态/债务 单次 LLM）")
     except Exception as e:

@@ -1001,12 +1001,12 @@ class _SettingsPageState extends State<_SettingsPage> {
           open: _addFormOpen,
           child: _buildAddProviderForm(),
         ),
-        const Padding(
-          padding: EdgeInsets.only(top: 24),
+        Padding(
+          padding: const EdgeInsets.only(top: 24),
           child: Center(
             child: Text(
-              '仓颉 · 0.1.0 · PRoot 本地双引擎',
-              style: TextStyle(fontSize: 10.5, color: Color(0xFFB4B4BF)),
+              '仓颉 · 1.0.0 · ${c.runtimeStatus.launchMode == 'tawcroot' ? 'tawcroot' : 'PRoot'} 本地双引擎',
+              style: const TextStyle(fontSize: 10.5, color: Color(0xFFB4B4BF)),
             ),
           ),
         ),
@@ -1060,7 +1060,9 @@ class _SettingsPageState extends State<_SettingsPage> {
           ),
           const SizedBox(height: 6),
           Text(
-            'PlotPilot (:8005): ${st.plotpilotReady ? "在线" : "启动中"}  ·  dsh (:3080): ${st.dshReady ? "在线" : "启动中"}\n${st.message}',
+            st.ready
+                ? 'PlotPilot (:8005): 在线  ·  dsh (:3080): 在线'
+                : 'PlotPilot (:8005): ${st.plotpilotReady ? "在线" : "启动中"}  ·  dsh (:3080): ${st.dshReady ? "在线" : "启动中"}\n${st.message}',
             style: const TextStyle(fontSize: 11.5, height: 1.5, color: CangjieColors.t2),
           ),
           if (c.batteryOptimizationIgnored == false) ...[

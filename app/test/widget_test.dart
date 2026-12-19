@@ -720,6 +720,17 @@ void main() {
     await c.deleteNovel(nid);
     expect(c.novels, isNotEmpty);
     expect(c.activeNovel.conversations, isNotEmpty);
+
+    // Avatar glyph skips bracket tags like [待定]（暂代《...》）
+    final pendingNovel = NovelProject(
+      id: 'n_pending',
+      title: '[待定]（暂代《天债契录》）',
+      genre: '规则怪谈',
+      subtitle: '',
+      gradientStart: const Color(0xFF111111),
+      gradientEnd: const Color(0xFF222222),
+    );
+    expect(pendingNovel.markChar, '天');
   });
 }
 

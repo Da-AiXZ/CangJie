@@ -845,17 +845,13 @@ export function apply(ctx: Context, config: PlotPilotPluginConfig = {}): void {
       switch (args.action) {
         case 'start': {
           await client.updateAutoApproveMode(args.novel_id, args.auto_approve_mode ?? true, exec.signal).catch(() => ({}))
-          let effectiveMaxAuto = args.max_auto_chapters
-          if (effectiveMaxAuto !== undefined && effectiveMaxAuto > 0) {
-            const st = await client.getAutopilotStatus(args.novel_id, exec.signal).catch(() => null)
-            const completed = Number(st?.completed_chapters ?? st?.current_auto_chapters ?? 0) || 0
-            if (completed > 0 && effectiveMaxAuto <= completed) {
-              effectiveMaxAuto = completed + effectiveMaxAuto
-            }
-          }
+          const batchChapters =
+            args.max_auto_chapters !== undefined && args.max_auto_chapters > 0
+              ? Math.floor(args.max_auto_chapters)
+              : undefined
           return asJson(await client.request('POST', `/api/v1/autopilot/${id}/start`, {
             ...(args.target_chapters !== undefined ? { target_chapters: args.target_chapters } : {}),
-            ...(effectiveMaxAuto !== undefined ? { max_auto_chapters: effectiveMaxAuto } : {}),
+            ...(batchChapters !== undefined ? { batch_chapters: batchChapters } : {}),
             ...(args.target_words_per_chapter !== undefined ? { target_words_per_chapter: args.target_words_per_chapter } : {}),
           }, exec.signal))
         }

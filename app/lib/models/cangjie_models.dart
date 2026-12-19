@@ -510,8 +510,14 @@ class NovelProject {
   }) : conversations = conversations ?? [];
 
   String get markChar {
-    final it = title.runes.iterator;
-    return it.moveNext() ? String.fromCharCode(it.current) : '书';
+    var cleaned = title.trim();
+    cleaned = cleaned.replaceAll(RegExp(r'^[（(【\[]待定[）)】\]]\s*'), '');
+    cleaned = cleaned.replaceAll(RegExp(r'^[\s\[【（(《「『“"·—\-]+'), '');
+    cleaned = cleaned.replaceAll(RegExp(r'^(暂代|暂定)[《「『“"\s]*'), '');
+    final it = cleaned.runes.iterator;
+    if (it.moveNext()) return String.fromCharCode(it.current);
+    final orig = title.trim().runes.iterator;
+    return orig.moveNext() ? String.fromCharCode(orig.current) : '书';
   }
 
   Map<String, dynamic> toJson() => {

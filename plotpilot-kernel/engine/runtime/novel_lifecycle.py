@@ -118,11 +118,31 @@ async def process_novel(host: Any, novel: Novel) -> None:
         elif novel.current_stage == NovelStage.PAUSED_FOR_REVIEW:
             if getattr(novel, "auto_approve_mode", False):
                 shared = _active_invocation_state(novel.novel_id.value)
+                inv_status = str(shared.get("active_invocation_status") or "").strip().lower()
                 if shared.get("has_active_invocation"):
+                    if inv_status in {"blocked", "failed", "cancelled"}:
+                        logger.warning(
+                            "[%s] 全自动模式：invocation 已进入终态 %s（session=%s），自动停机解除死等",
+                            novel.novel_id,
+                            inv_status,
+                            shared.get("active_invocation_session_id") or "",
+                        )
+                        host._update_shared_state(
+                            novel.novel_id.value,
+                            has_active_invocation=False,
+                            requires_ai_review=False,
+                            active_invocation_session_id="",
+                            active_invocation_status=inv_status,
+                            autopilot_status=AutopilotStatus.STOPPED.value,
+                            autopilot_pause_reason=f"invocation_{inv_status}",
+                        )
+                        novel.autopilot_status = AutopilotStatus.STOPPED
+                        host._save_novel_state(novel)
+                        return
                     logger.info(
                         "[%s] 全自动模式：invocation 尚未完成，保持等待 status=%s session=%s",
                         novel.novel_id,
-                        shared.get("active_invocation_status") or "unknown",
+                        inv_status or "unknown",
                         shared.get("active_invocation_session_id") or "",
                     )
                     return

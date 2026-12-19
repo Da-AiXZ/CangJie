@@ -310,7 +310,10 @@ def test_anti_ai_thresholds_match_0_100_scale():
     from application.audit.services.anti_ai_metrics import AntiAIMetricsService
 
     auditor = AntiAIAuditor()
-    clean = "他推开旧木门，把账册压在黑铁镇纸下，灯芯噼啪响了一声。" * 60
+    clean = "".join(
+        f"第{i}更鼓响，他推开旧木门，把账册压在编号{i}的黑铁镇纸下，灯芯噼啪响了一声。"
+        for i in range(60)
+    )
     mild_dashes = clean + "——" * 3
     slopped = (
         "他嘴角勾起一笑，眼神冰冷，倒吸一口凉气，如同闪电一般冲出。"
@@ -405,3 +408,185 @@ async def test_foreshadow_ledger_preserves_resolve_window_and_importance():
     assert res[0].suggested_resolve_chapter == 7
     assert res[0].resolve_chapter_window == 6
     assert res[0].importance == "critical"
+
+
+def test_fuzzy_match_foreshadow_rejects_stopchar_noise():
+    from application.world.services.chapter_narrative_sync import _fuzzy_match_foreshadow
+
+    items = [
+        SimpleNamespace(id="f1", description="周守拙手里那块没有署名的黑木牌是什么"),
+        SimpleNamespace(id="f2", description="城门值守人为何在子时换了一套铜印"),
+    ]
+    assert _fuzzy_match_foreshadow("这是一个不能说的秘密的开始", items) is None
+    matched = _fuzzy_match_foreshadow("黑木牌没有署名到底是谁给的", items)
+    assert matched is not None and matched.id == "f1"
+
+
+def test_persist_foreshadow_blocks_same_chapter_consume_and_dedups():
+    from application.world.services.chapter_narrative_sync import (
+        persist_bundle_triples_and_foreshadows,
+    )
+    from domain.novel.entities.foreshadowing_registry import ForeshadowingRegistry
+    from domain.novel.value_objects.foreshadowing import ForeshadowingStatus
+    from domain.novel.value_objects.novel_id import NovelId
+
+    reg = ForeshadowingRegistry(id="r1", novel_id=NovelId("n1"))
+
+    class _FakeFshRepo:
+        def get_by_novel_id(self, _nid):
+            return reg
+
+        def save(self, updated):
+            nonlocal reg
+            reg = updated
+
+    bundle = {
+        "foreshadow_hints": [
+            {"data": {"description": "周守拙袖中的残破账册", "importance": "high", "suggested_resolve_offset": 4}},
+            {"data": {"description": "周守拙袖中的残破账册", "importance": "high", "suggested_resolve_offset": 4}},
+        ],
+        "consumed_foreshadows": ["周守拙袖中的残破账册"],
+    }
+    persist_bundle_triples_and_foreshadows("n1", 3, bundle, None, _FakeFshRepo())
+    assert len(reg.foreshadowings) == 1
+    assert reg.foreshadowings[0].status == ForeshadowingStatus.PLANTED
+
+    # Chapter 4 can validly consume a foreshadow planted in chapter 3
+    persist_bundle_triples_and_foreshadows(
+        "n1", 4, {"consumed_foreshadows": ["周守拙袖中的残破账册"]}, None, _FakeFshRepo()
+    )
+    assert reg.foreshadowings[0].status == ForeshadowingStatus.RESOLVED
+    assert reg.foreshadowings[0].resolved_in_chapter == 4
+
+
+def test_anti_ai_auditor_detects_duplicate_dialogue_and_sentence():
+    from application.audit.services.anti_ai_audit import AntiAIAuditor
+
+    text = (
+        "掌柜低头核对账簿，说：“是。”\n"
+        "窗棂上的雨滴顺着木纹慢慢滑落进青石缝隙里。\n"
+        "吏员按住印泥，冷声道：“编号无误，印已补。”\n"
+        "众人沉默片刻，答：“是。”\n"
+        "窗棂上的雨滴顺着木纹慢慢滑落进青石缝隙里。\n"
+        "临走前吏员又重复了一句：“编号无误，印已补。”"
+    )
+    report = AntiAIAuditor().scan_chapter("ch3", text)
+    rep_hits = [h for h in report.hits if h.category == "重复"]
+    patterns = [h.pattern for h in rep_hits]
+    assert "重复台词" in patterns
+    assert "重复句式" in patterns
+    assert all("“是。”" not in h.text for h in rep_hits)
+    assert any("重复台词/句式" in r for r in report.recommendations)
+
+
+@pytest.mark.asyncio
+async def test_auto_approve_unblocks_on_failed_invocation(monkeypatch):
+    from domain.novel.entities.novel import AutopilotStatus, NovelStage
+    from engine.runtime import novel_lifecycle
+
+    updates = []
+    saved = []
+
+    class _Host:
+        circuit_breaker = None
+
+        def _is_still_running(self, _novel):
+            return True
+
+        def _update_shared_state(self, nid, **kw):
+            updates.append((nid, kw))
+
+        def _save_novel_state(self, novel):
+            saved.append((novel.autopilot_status, novel.current_stage))
+
+        def _merge_autopilot_status_from_db(self, _novel):
+            pass
+
+    novel = SimpleNamespace(
+        novel_id=SimpleNamespace(value="n_deadlock"),
+        current_stage=NovelStage.PAUSED_FOR_REVIEW,
+        autopilot_status=AutopilotStatus.RUNNING,
+        auto_approve_mode=True,
+        consecutive_error_count=0,
+    )
+    monkeypatch.setattr(
+        novel_lifecycle,
+        "_active_invocation_state",
+        lambda _nid: {
+            "has_active_invocation": True,
+            "active_invocation_status": "failed",
+            "active_invocation_session_id": "sess_fail",
+        },
+    )
+    await novel_lifecycle.process_novel(_Host(), novel)
+    assert novel.autopilot_status == AutopilotStatus.STOPPED
+    cleared = [kw for _nid, kw in updates if "has_active_invocation" in kw]
+    assert cleared and cleared[-1]["has_active_invocation"] is False
+    assert cleared[-1]["autopilot_pause_reason"] == "invocation_failed"
+    assert saved and saved[-1][0] == AutopilotStatus.STOPPED
+
+
+@pytest.mark.asyncio
+async def test_start_autopilot_batch_chapters_and_legacy_delta(monkeypatch):
+    from interfaces.api.v1.engine import autopilot_routes
+
+    captured = {}
+
+    class _FakeConn:
+        def execute(self, _sql, _params=()):
+            return SimpleNamespace(fetchone=lambda: (3,))
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        autopilot_routes,
+        "_open_sqlite_diagnostic_connection",
+        lambda _path: _FakeConn(),
+    )
+    monkeypatch.setattr(
+        autopilot_routes,
+        "_get_shared_state_for_novel",
+        lambda _nid: {
+            "_updated_at": 1,
+            "current_stage": "writing",
+            "target_chapters": 100,
+            "target_words_per_chapter": 2500,
+            "_cached_completed_chapters": 0,
+        },
+    )
+
+    def _fake_persist(nid, *, max_auto_chapters, target_chapters, target_words_per_chapter):
+        captured["max_auto_chapters"] = max_auto_chapters
+        captured["target_chapters"] = target_chapters
+        return {"decision": None, "run_epoch": 2}
+
+    monkeypatch.setattr(autopilot_routes, "_persist_autopilot_running_sync", _fake_persist)
+
+    res1 = await autopilot_routes.start_autopilot(
+        "n1", autopilot_routes.StartRequest(batch_chapters=5)
+    )
+    assert res1["max_auto_chapters"] == 8
+    assert captured["max_auto_chapters"] == 8
+
+    res2 = await autopilot_routes.start_autopilot(
+        "n1", autopilot_routes.StartRequest(max_auto_chapters=2)
+    )
+    assert res2["max_auto_chapters"] == 5
+    assert captured["max_auto_chapters"] == 5
+
+    res3 = await autopilot_routes.start_autopilot(
+        "n1", autopilot_routes.StartRequest(max_auto_chapters=120)
+    )
+    assert res3["max_auto_chapters"] == 120
+    assert captured["max_auto_chapters"] == 120
+
+    def _failing_persist(nid, *, max_auto_chapters, target_chapters, target_words_per_chapter):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(autopilot_routes, "_persist_autopilot_running_sync", _failing_persist)
+    with pytest.raises(HTTPException) as exc_info:
+        await autopilot_routes.start_autopilot(
+            "n1", autopilot_routes.StartRequest(batch_chapters=1)
+        )
+    assert exc_info.value.status_code == 503

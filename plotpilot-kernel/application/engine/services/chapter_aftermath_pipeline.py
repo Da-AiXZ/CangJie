@@ -384,8 +384,25 @@ class ChapterAftermathPipeline:
         content: str,
         evidence: Dict[str, Any],
     ) -> None:
-        # 3) 结构树 KG 推断
+        # 3) 结构树 KG 推断 + 实体提及索引（覆盖 Autopilot 与手动 PUT）
         await infer_kg_from_chapter(novel_id, chapter_number)
+        try:
+            from application.manuscript.reindex_job import reindex_chapter_entity_mentions
+
+            await asyncio.to_thread(
+                reindex_chapter_entity_mentions,
+                novel_id,
+                chapter_number,
+                content,
+            )
+            evidence["entity_mentions_reindexed"] = True
+        except Exception as e:
+            logger.warning(
+                "实体提及索引更新失败（非致命）novel=%s ch=%s: %s",
+                novel_id,
+                chapter_number,
+                e,
+            )
 
         # 4) 质量护栏（建议模式）+ 快照落库 + 溯源（与手动 POST /guardrail/check 同源）
         try:

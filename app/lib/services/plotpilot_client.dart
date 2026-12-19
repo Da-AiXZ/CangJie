@@ -143,16 +143,16 @@ class PlotPilotClient {
     if (specialRequirements != null && specialRequirements.isNotEmpty) {
       body['special_requirements'] = specialRequirements;
     }
-    final data = await _request('PUT', '/api/v1/novels/$novelId', body: body);
+    final data = await _request('PUT', '/api/v1/novels/${_enc(novelId)}', body: body);
     return (data as Map).cast<String, dynamic>();
   }
 
   Future<void> ensureBible(String novelId) async {
     try {
-      await _request('GET', '/api/v1/bible/novels/$novelId/bible');
+      await _request('GET', '/api/v1/bible/novels/${_enc(novelId)}/bible');
     } on PlotPilotException catch (e) {
       if (e.statusCode == 404) {
-        await _request('POST', '/api/v1/bible/novels/$novelId/bible', body: {
+        await _request('POST', '/api/v1/bible/novels/${_enc(novelId)}/bible', body: {
           'bible_id': 'bible_$novelId',
           'novel_id': novelId,
         });
@@ -166,21 +166,21 @@ class PlotPilotClient {
     String novelId,
     Map<String, dynamic> worldbuilding,
   ) async {
-    await _request('PUT', '/api/v1/novels/$novelId/worldbuilding', body: worldbuilding);
+    await _request('PUT', '/api/v1/novels/${_enc(novelId)}/worldbuilding', body: worldbuilding);
   }
 
   Future<void> bulkUpdateBible(
     String novelId,
     Map<String, dynamic> payload,
   ) async {
-    await _request('PUT', '/api/v1/bible/novels/$novelId/bible', body: payload);
+    await _request('PUT', '/api/v1/bible/novels/${_enc(novelId)}/bible', body: payload);
   }
 
   Future<void> addForeshadow(
     String novelId,
     Map<String, dynamic> payload,
   ) async {
-    await _request('POST', '/api/v1/novels/$novelId/foreshadow-ledger', body: payload);
+    await _request('POST', '/api/v1/novels/${_enc(novelId)}/foreshadow-ledger', body: payload);
   }
 
   Future<Map<String, dynamic>> createStructureNode(
@@ -189,7 +189,7 @@ class PlotPilotClient {
   ) async {
     final data = await _request(
       'POST',
-      '/api/v1/novels/$novelId/structure/nodes',
+      '/api/v1/novels/${_enc(novelId)}/structure/nodes',
       body: payload,
     );
     return (data as Map?)?.cast<String, dynamic>() ?? const {};
@@ -202,7 +202,7 @@ class PlotPilotClient {
   }) async {
     await _request(
       'POST',
-      '/api/v1/novels/$novelId/chapters/$chapterNumber/ensure',
+      '/api/v1/novels/${_enc(novelId)}/chapters/$chapterNumber/ensure',
       body: {'title': title},
     );
   }
@@ -467,6 +467,8 @@ class PlotPilotClient {
       }
     }
 
+    var createdNovel = false;
+    String? preSnapshotId;
     if (!exists) {
       await createNovel(
         novelId: novelId,
@@ -483,6 +485,7 @@ class PlotPilotClient {
         writingStyle: (meta['writing_style'] ?? '').toString(),
         specialRequirements: specialCombined,
       );
+      createdNovel = true;
     } else {
       await updateNovel(
         novelId,
@@ -500,15 +503,16 @@ class PlotPilotClient {
         specialRequirements: specialCombined.isNotEmpty ? specialCombined : null,
       );
     }
-    await updateAutoApproveMode(novelId, autoApprove);
+    try {
+      await updateAutoApproveMode(novelId, autoApprove);
 
-    final snap = await createSnapshot(
-      novelId: novelId,
-      name: 'pre-cangjie-blueprint-commit',
-      description: 'Plan 终稿批量入库前自动快照',
-      triggerType: 'AUTO',
-    );
-    final preSnapshotId = snap['snapshot_id']?.toString();
+      final snap = await createSnapshot(
+        novelId: novelId,
+        name: 'pre-cangjie-blueprint-commit',
+        description: 'Plan 终稿批量入库前自动快照',
+        triggerType: 'AUTO',
+      );
+      preSnapshotId = snap['snapshot_id']?.toString();
 
     final rawWb = (draftJson['worldbuilding'] as Map?) ?? const {};
     final wb = normalizeWorldbuildingDimensions(
@@ -834,7 +838,7 @@ class PlotPilotClient {
       if (beatsRaw.isNotEmpty) {
         await _request(
           'PUT',
-          '/api/v1/novels/$novelId/chapters/$chNum/micro-beats',
+          '/api/v1/novels/${_enc(novelId)}/chapters/$chNum/micro-beats',
           body: {
             'micro_beats': [
               for (final b in beatsRaw)
@@ -872,25 +876,40 @@ class PlotPilotClient {
       }
     }
 
-    return {
-      'committed': true,
-      'novel_id': novelId,
-      'pre_snapshot_id': preSnapshotId,
-      'characters_committed': chars.length,
-      'chapters_initialized': sortedCh.length,
-    };
+      return {
+        'committed': true,
+        'novel_id': novelId,
+        'pre_snapshot_id': preSnapshotId,
+        'characters_committed': chars.length,
+        'chapters_initialized': sortedCh.length,
+      };
+    } catch (e) {
+      if (createdNovel) {
+        try {
+          await deleteNovel(novelId);
+        } catch (_) {
+          // best-effort rollback for newly created partial novel
+        }
+      } else if (preSnapshotId != null && preSnapshotId.isNotEmpty) {
+        throw PlotPilotException(
+          e is PlotPilotException ? e.statusCode : 500,
+          '立项入库中途失败（可用快照 $preSnapshotId 恢复）: $e',
+        );
+      }
+      rethrow;
+    }
   }
 
   Future<void> updateAutoApproveMode(String novelId, bool autoApprove) async {
     await _request(
       'PATCH',
-      '/api/v1/novels/$novelId/auto-approve-mode',
+      '/api/v1/novels/${_enc(novelId)}/auto-approve-mode',
       body: {'auto_approve_mode': autoApprove},
     );
   }
 
   Future<List<Map<String, dynamic>>> listChapters(String novelId) async {
-    final data = await _request('GET', '/api/v1/novels/$novelId/chapters');
+    final data = await _request('GET', '/api/v1/novels/${_enc(novelId)}/chapters');
     if (data is List) {
       return data.whereType<Map>().map((e) => e.cast<String, dynamic>()).toList();
     }
@@ -904,7 +923,7 @@ class PlotPilotClient {
   ) async {
     await _request(
       'PUT',
-      '/api/v1/novels/$novelId/chapters/$chapterNumber',
+      '/api/v1/novels/${_enc(novelId)}/chapters/$chapterNumber',
       body: {'content': content},
     );
   }
@@ -916,7 +935,7 @@ class PlotPilotClient {
   ) async {
     await _request(
       'PATCH',
-      '/api/v1/novels/$novelId/chapters/$chapterNumber/hint',
+      '/api/v1/novels/${_enc(novelId)}/chapters/$chapterNumber/hint',
       body: {'generation_hint': hint, 'hint': hint},
     );
   }
@@ -928,7 +947,7 @@ class PlotPilotClient {
   ) async {
     await _request(
       'PUT',
-      '/api/v1/novels/$novelId/chapters/$chapterNumber/micro-beats',
+      '/api/v1/novels/${_enc(novelId)}/chapters/$chapterNumber/micro-beats',
       body: {
         'micro_beats': descriptions
             .where((d) => d.trim().isNotEmpty)
@@ -1103,10 +1122,15 @@ class PlotPilotClient {
   Future<void> startAutopilot(
     String novelId, {
     int? maxAutoChapters,
+    int? batchChapters,
     int? targetChapters,
   }) async {
     final body = <String, dynamic>{};
-    if (maxAutoChapters != null) body['max_auto_chapters'] = maxAutoChapters;
+    if (batchChapters != null && batchChapters > 0) {
+      body['batch_chapters'] = batchChapters;
+    } else if (maxAutoChapters != null) {
+      body['max_auto_chapters'] = maxAutoChapters;
+    }
     if (targetChapters != null) body['target_chapters'] = targetChapters;
     await _request('POST', '/api/v1/autopilot/${_enc(novelId)}/start', body: body);
   }

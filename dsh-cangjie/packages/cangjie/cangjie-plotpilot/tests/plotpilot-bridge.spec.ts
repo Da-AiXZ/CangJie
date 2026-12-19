@@ -522,7 +522,7 @@ describe('PlotPilot bridge plugin', () => {
     }, dir)
     expect(startRes.isError).toBe(false)
     const startCall = mock.calls.find(c => c.url === '/api/v1/autopilot/n1/start')
-    expect(startCall?.body).toEqual({ max_auto_chapters: 1 })
+    expect(startCall?.body).toEqual({ batch_chapters: 1 })
     const autoApproveCall = mock.calls.find(c => c.url === '/api/v1/novels/n1/auto-approve-mode')
     expect(autoApproveCall?.body).toEqual({ auto_approve_mode: true })
 

@@ -204,6 +204,36 @@ class RuntimeBridge {
     }
   }
 
+  Future<String?> encryptSecret(String plain) async {
+    if (!isSupportedPlatform || plain.isEmpty) return null;
+    try {
+      return await _channel
+          .invokeMethod<String>('encryptSecret', <String, Object?>{'value': plain})
+          .timeout(_channelTimeout);
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    } on TimeoutException {
+      return null;
+    }
+  }
+
+  Future<String?> decryptSecret(String payload) async {
+    if (!isSupportedPlatform || payload.isEmpty) return null;
+    try {
+      return await _channel
+          .invokeMethod<String>('decryptSecret', <String, Object?>{'value': payload})
+          .timeout(_channelTimeout);
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    } on TimeoutException {
+      return null;
+    }
+  }
+
   Future<String?> startSpeechRecognition() async {
     if (!isSupportedPlatform) return null;
     try {

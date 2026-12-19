@@ -388,6 +388,16 @@ async def llm_chapter_extract_bundle(
     }
 
 
+_FORESHADOW_STOP_CHARS = set("的了是在不有人这那为之与及而着过就都也把被让给个一他她它们你我上下中里着来去")
+
+
+def _extract_bigrams(text: str) -> set:
+    compact = "".join(ch for ch in text if ch.isalnum() or "\u4e00" <= ch <= "\u9fff")
+    if len(compact) < 2:
+        return set()
+    return {compact[i : i + 2] for i in range(len(compact) - 1)}
+
+
 def _fuzzy_match_foreshadow(consumed_desc: str, pending_list: List[Any]) -> Optional[Any]:
     """模糊匹配消费的伏笔描述与待回收列表。
     
@@ -402,6 +412,8 @@ def _fuzzy_match_foreshadow(consumed_desc: str, pending_list: List[Any]) -> Opti
         return None
     
     consumed_lower = consumed_desc.lower().strip()
+    if len(consumed_lower) < 2:
+        return None
     
     # 优先精确匹配
     for f in pending_list:
@@ -409,21 +421,38 @@ def _fuzzy_match_foreshadow(consumed_desc: str, pending_list: List[Any]) -> Opti
         if desc and desc.lower().strip() == consumed_lower:
             return f
     
-    # 其次模糊匹配（包含关系）
+    # 其次模糊匹配（有效包含关系或二元词/去停用字重叠，避免单字停用词误匹配）
+    consumed_bigrams = _extract_bigrams(consumed_lower)
+    consumed_content_chars = {
+        ch for ch in consumed_lower
+        if (ch.isalnum() or "\u4e00" <= ch <= "\u9fff") and ch not in _FORESHADOW_STOP_CHARS
+    }
     for f in pending_list:
         desc = getattr(f, 'description', None) or getattr(f, 'question', None)
-        if desc:
-            desc_lower = desc.lower().strip()
-            # 检查是否有足够的重叠
-            if consumed_lower in desc_lower or desc_lower in consumed_lower:
+        if not desc:
+            continue
+        desc_lower = desc.lower().strip()
+        if (
+            len(consumed_lower) >= 4
+            and len(desc_lower) >= 4
+            and (consumed_lower in desc_lower or desc_lower in consumed_lower)
+        ):
+            return f
+        desc_bigrams = _extract_bigrams(desc_lower)
+        if consumed_bigrams and desc_bigrams:
+            bg_overlap = len(consumed_bigrams & desc_bigrams) / min(len(consumed_bigrams), len(desc_bigrams))
+            if bg_overlap >= 0.45:
                 return f
-            # 检查关键词重叠（至少 50% 的词匹配）
-            consumed_words = set(consumed_lower)
-            desc_words = set(desc_lower)
-            if consumed_words and desc_words:
-                overlap = len(consumed_words & desc_words) / min(len(consumed_words), len(desc_words))
-                if overlap >= 0.5:
-                    return f
+        desc_content_chars = {
+            ch for ch in desc_lower
+            if (ch.isalnum() or "\u4e00" <= ch <= "\u9fff") and ch not in _FORESHADOW_STOP_CHARS
+        }
+        if len(consumed_content_chars) >= 3 and len(desc_content_chars) >= 3:
+            char_overlap = len(consumed_content_chars & desc_content_chars) / min(
+                len(consumed_content_chars), len(desc_content_chars)
+            )
+            if char_overlap >= 0.65:
+                return f
     
     return None
 
@@ -484,7 +513,7 @@ def persist_bundle_triples_and_foreshadows(
                 except Exception as e:
                     logger.debug("三元组落库跳过: %s", e)
 
-    if foreshadowing_repo and hints:
+    if foreshadowing_repo and (hints or consumed):
         try:
             registry = foreshadowing_repo.get_by_novel_id(NovelId(novel_id))
             if not registry:
@@ -543,6 +572,14 @@ def persist_bundle_triples_and_foreshadows(
                         resolve_hint = str(resolve_hint).strip()[:100]  # 限制长度
                 if not desc:
                     continue
+                # 防双写：若已有高度相似的未回收伏笔或潜台词条目，则跳过重复种植
+                existing_open = list(registry.get_unresolved()) + list(registry.get_pending_subtext_entries())
+                if _fuzzy_match_foreshadow(desc, existing_open) is not None:
+                    logger.info(
+                        "伏笔去重跳过 novel=%s ch=%s: %s",
+                        novel_id, chapter_number, desc[:50],
+                    )
+                    continue
                 # ★ Phase 2: 种植预算检查
                 planted_count += 1
                 if planted_count > MAX_NEW_PER_CHAPTER:
@@ -586,11 +623,16 @@ def persist_bundle_triples_and_foreshadows(
                 except Exception as e:
                     logger.debug("伏笔入库跳过: %s", e)
             
-            # 处理伏笔消费：将 LLM 识别的已消费伏笔标记为 RESOLVED/consumed
+            # 处理伏笔消费：仅允许回收此前章节埋设的伏笔，避免同章刚埋即被误标为已回收
             if consumed:
-                # 获取所有待回收伏笔
-                pending_foreshadows = registry.get_unresolved()
-                pending_subtext = registry.get_pending_subtext_entries()
+                pending_foreshadows = [
+                    f for f in registry.get_unresolved()
+                    if getattr(f, "planted_in_chapter", 0) < chapter_number
+                ]
+                pending_subtext = [
+                    e for e in registry.get_pending_subtext_entries()
+                    if getattr(e, "chapter", 0) < chapter_number
+                ]
                 
                 consumed_count = 0
                 for consumed_desc in consumed:

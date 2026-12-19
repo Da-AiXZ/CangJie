@@ -8,19 +8,28 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
 import android.speech.RecognizerIntent
+import android.util.Base64
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.security.KeyStore
 import java.security.MessageDigest
 import java.util.Locale
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 class MainActivity : FlutterActivity() {
     companion object {
         private const val CHANNEL = "com.cangjie.novel/runtime"
+        private const val KEYSTORE_ALIAS = "cangjie_api_keys_v1"
         private const val REQ_SPEECH = 4102
         private const val REQ_NOTIF = 4103
     }
@@ -106,6 +115,24 @@ class MainActivity : FlutterActivity() {
                     }.getOrDefault(false)
                     result.success(ok)
                 }
+                "encryptSecret" -> {
+                    val plain = call.argument<String>("value") ?: ""
+                    if (plain.isEmpty()) {
+                        result.success("")
+                    } else {
+                        val enc = runCatching { encryptWithKeystore(plain) }.getOrNull()
+                        result.success(enc)
+                    }
+                }
+                "decryptSecret" -> {
+                    val payload = call.argument<String>("value") ?: ""
+                    if (payload.isEmpty()) {
+                        result.success("")
+                    } else {
+                        val dec = runCatching { decryptWithKeystore(payload) }.getOrNull()
+                        result.success(dec)
+                    }
+                }
                 else -> result.notImplemented()
             }
         }
@@ -121,6 +148,43 @@ class MainActivity : FlutterActivity() {
         pendingSpeechResult?.error("CANCELLED", "页面已销毁", null)
         pendingSpeechResult = null
         super.onDestroy()
+    }
+
+    private fun getOrCreateSecretKey(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        val existing = ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey
+        if (existing != null) return existing
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        gen.init(
+            KeyGenParameterSpec.Builder(
+                KEYSTORE_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build(),
+        )
+        return gen.generateKey()
+    }
+
+    private fun encryptWithKeystore(plain: String): String {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey())
+        val iv = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
+        val ct = Base64.encodeToString(cipher.doFinal(plain.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
+        return "enc:v1:$iv:$ct"
+    }
+
+    private fun decryptWithKeystore(payload: String): String? {
+        if (!payload.startsWith("enc:v1:")) return payload
+        val parts = payload.removePrefix("enc:v1:").split(":", limit = 2)
+        if (parts.size != 2) return null
+        val iv = Base64.decode(parts[0], Base64.NO_WRAP)
+        val ct = Base64.decode(parts[1], Base64.NO_WRAP)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, getOrCreateSecretKey(), GCMParameterSpec(128, iv))
+        return String(cipher.doFinal(ct), Charsets.UTF_8)
     }
 
     private fun safeWorkspaceDirName(raw: String): String {

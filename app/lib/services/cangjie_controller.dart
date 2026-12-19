@@ -1090,11 +1090,16 @@ class CangjieController extends ChangeNotifier {
         final t = seg.traces[i];
         if (!t.isStreaming) continue;
         if (thinkingOnly && t.kind != TraceKind.thinking) continue;
+        final doneExcerpt = (t.kind == TraceKind.thinking &&
+                t.excerpt == '开始推演…' &&
+                (t.thinkContent ?? '').trim().isEmpty)
+            ? '已完成思考'
+            : t.excerpt;
         seg.traces[i] = TraceEntry(
           id: t.id,
           kind: t.kind,
           title: t.title,
-          excerpt: t.excerpt,
+          excerpt: doneExcerpt,
           thinkContent: t.thinkContent,
           toolInput: t.toolInput,
           toolOutput: t.toolOutput,
@@ -2072,45 +2077,63 @@ class CangjieController extends ChangeNotifier {
       if (rawProv != null) {
         final list = jsonDecode(rawProv);
         if (list is List && list.isNotEmpty) {
+          final secretBridge = RuntimeBridge();
+          var needsPlaintextMigration = false;
+          final loadedProviders = <ProviderConfig>[];
+          for (final m in list.whereType<Map>()) {
+            final rawModels = m['models'] as List? ?? const [];
+            final pid = m['id']?.toString() ?? 'custom';
+            var parsedModels = rawModels
+                .whereType<Map>()
+                .map((mm) => ProviderModelSpec(
+                      id: mm['id']?.toString() ?? '',
+                      contextWindow:
+                          mm['contextWindow']?.toString() ?? '128K',
+                      maxOutput: mm['maxOutput']?.toString() ?? '8K',
+                    ))
+                .toList();
+            final ids = parsedModels.map((x) => x.id).toSet();
+            if (pid == 'deepseek' &&
+                ids.length == 2 &&
+                ids.contains('deepseek-chat') &&
+                ids.contains('deepseek-reasoner')) {
+              parsedModels = [
+                ProviderModelSpec(
+                    id: 'deepseek-flash',
+                    contextWindow: '1048K',
+                    maxOutput: '64K'),
+                ProviderModelSpec(
+                    id: 'deepseek-v4-pro',
+                    contextWindow: '128K',
+                    maxOutput: '64K'),
+              ];
+            }
+            var resolvedKey = '';
+            final encKey = m['apiKeyEnc']?.toString() ?? '';
+            final plainKey = m['apiKey']?.toString() ?? '';
+            if (encKey.isNotEmpty) {
+              resolvedKey = (await secretBridge.decryptSecret(encKey)) ?? '';
+            } else if (plainKey.isNotEmpty) {
+              resolvedKey = plainKey;
+              if (secretBridge.isSupportedPlatform) {
+                needsPlaintextMigration = true;
+              }
+            }
+            loadedProviders.add(ProviderConfig(
+              id: pid,
+              name: m['name']?.toString() ?? 'Custom',
+              protocol: m['protocol']?.toString() ?? 'openai',
+              apiKey: resolvedKey,
+              baseUrl: m['baseUrl']?.toString() ?? '',
+              models: parsedModels,
+            ));
+          }
           providers
             ..clear()
-            ..addAll(list.whereType<Map>().map((m) {
-              final rawModels = m['models'] as List? ?? const [];
-              final pid = m['id']?.toString() ?? 'custom';
-              var parsedModels = rawModels
-                  .whereType<Map>()
-                  .map((mm) => ProviderModelSpec(
-                        id: mm['id']?.toString() ?? '',
-                        contextWindow:
-                            mm['contextWindow']?.toString() ?? '128K',
-                        maxOutput: mm['maxOutput']?.toString() ?? '8K',
-                      ))
-                  .toList();
-              final ids = parsedModels.map((x) => x.id).toSet();
-              if (pid == 'deepseek' &&
-                  ids.length == 2 &&
-                  ids.contains('deepseek-chat') &&
-                  ids.contains('deepseek-reasoner')) {
-                parsedModels = [
-                  ProviderModelSpec(
-                      id: 'deepseek-flash',
-                      contextWindow: '1048K',
-                      maxOutput: '64K'),
-                  ProviderModelSpec(
-                      id: 'deepseek-v4-pro',
-                      contextWindow: '128K',
-                      maxOutput: '64K'),
-                ];
-              }
-              return ProviderConfig(
-                id: pid,
-                name: m['name']?.toString() ?? 'Custom',
-                protocol: m['protocol']?.toString() ?? 'openai',
-                apiKey: m['apiKey']?.toString() ?? '',
-                baseUrl: m['baseUrl']?.toString() ?? '',
-                models: parsedModels,
-              );
-            }));
+            ..addAll(loadedProviders);
+          if (needsPlaintextMigration) {
+            unawaited(_persistSettings());
+          }
         }
       }
       final raw = prefs.getString('cangjie_routing_v1');
@@ -2142,24 +2165,32 @@ class CangjieController extends ChangeNotifier {
     // Write local SharedPreferences immediately so UI/disk never lag behind network calls.
     try {
       final prefs = await SharedPreferences.getInstance();
+      final secretBridge = RuntimeBridge();
+      final serializedProviders = <Map<String, Object?>>[];
+      for (final p in providers) {
+        final rawKey = p.apiKey.trim();
+        final encKey = rawKey.isNotEmpty ? await secretBridge.encryptSecret(rawKey) : null;
+        serializedProviders.add({
+          'id': p.id,
+          'name': p.name,
+          'protocol': p.protocol,
+          if (encKey != null && encKey.isNotEmpty)
+            'apiKeyEnc': encKey
+          else
+            'apiKey': p.apiKey,
+          'baseUrl': p.baseUrl,
+          'models': p.models
+              .map((m) => {
+                    'id': m.id,
+                    'contextWindow': m.contextWindow,
+                    'maxOutput': m.maxOutput,
+                  })
+              .toList(),
+        });
+      }
       await prefs.setString(
         'cangjie_providers_v1',
-        jsonEncode(providers
-            .map((p) => {
-                  'id': p.id,
-                  'name': p.name,
-                  'protocol': p.protocol,
-                  'apiKey': p.apiKey,
-                  'baseUrl': p.baseUrl,
-                  'models': p.models
-                      .map((m) => {
-                            'id': m.id,
-                            'contextWindow': m.contextWindow,
-                            'maxOutput': m.maxOutput,
-                          })
-                      .toList(),
-                })
-            .toList()),
+        jsonEncode(serializedProviders),
       );
       await prefs.setString(
         'cangjie_routing_v1',

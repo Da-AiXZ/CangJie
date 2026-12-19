@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -52,6 +53,9 @@ class AntiAIAuditor:
         """对章节进行 Anti-AI 审计。"""
         scanner = ClicheScanner(use_enhanced=True)
         hits = scanner.scan_cliches(content)
+        rep_hits = self._detect_repetitions(content)
+        if rep_hits:
+            hits = sorted(hits + rep_hits, key=lambda h: h.start)
         metrics = self._calculate_metrics(chapter_id, hits, content)
         recommendations = self._generate_recommendations(metrics, hits)
         improvement_suggestions = self._generate_improvement_suggestions(hits)
@@ -62,6 +66,66 @@ class AntiAIAuditor:
             recommendations=recommendations,
             improvement_suggestions=improvement_suggestions,
         )
+
+    @staticmethod
+    def _normalize_for_dedup(text: str) -> str:
+        return re.sub(r"[\s，。！？；：、,.!?;:“”\"'‘’（）()【】\[\]—…-]+", "", text).lower()
+
+    def _detect_repetitions(self, content: str) -> List[ClicheHit]:
+        """检测章内无意复读的长对白或叙述句（仅报告第 2 次及之后出现）。"""
+        if not content:
+            return []
+        rep_hits: List[ClicheHit] = []
+        seen_quotes: Dict[str, int] = {}
+        quote_spans: List[tuple[int, int]] = []
+        for m in re.finditer(r"[“\"]([^”\"\n]{4,120})[”\"]", content):
+            quote_spans.append((m.start(), m.end()))
+            inner = m.group(1).strip()
+            # 仅把带句末标点的引用视为完整台词，避免将招牌/编号/术语（如“抄契房杂役十三号”）误报为复读
+            if not re.search(r"[。！？…]$", inner):
+                continue
+            norm = self._normalize_for_dedup(inner)
+            if len(norm) < 6:
+                continue
+            if norm in seen_quotes:
+                rep_hits.append(
+                    ClicheHit(
+                        pattern="重复台词",
+                        text=m.group(0),
+                        start=m.start(),
+                        end=m.end(),
+                        severity="info",
+                        category="重复",
+                        replacement_hint="检查是否无意复读，保留一处或改写变体",
+                    )
+                )
+            else:
+                seen_quotes[norm] = m.start()
+
+        seen_sentences: Dict[str, int] = {}
+        for m in re.finditer(r"[^。！？；\n]{12,180}[。！？]", content):
+            if any(m.start() >= qs and m.end() <= qe for qs, qe in quote_spans):
+                continue
+            raw_sent = m.group(0).strip()
+            norm = self._normalize_for_dedup(raw_sent)
+            if len(norm) < 12:
+                continue
+            if norm in seen_sentences:
+                rep_hits.append(
+                    ClicheHit(
+                        pattern="重复句式",
+                        text=raw_sent[:40],
+                        start=m.start(),
+                        end=m.end(),
+                        severity="info",
+                        category="重复",
+                        replacement_hint="避免叙述句完全重复，合并或变换视角",
+                    )
+                )
+            else:
+                seen_sentences[norm] = m.start()
+
+        return rep_hits
 
     def _calculate_metrics(self, chapter_id: str, hits: List[ClicheHit], content: str) -> AntiAIMetrics:
         """计算 Anti-AI 指标。"""
@@ -112,6 +176,8 @@ class AntiAIAuditor:
             recs.append("声线标签过多：建议用对白的标点和断句表现语气")
         if metrics.category_distribution.get("情绪", 0) > 2:
             recs.append("情绪标签过多：建议通过动作和环境暗示传递情绪")
+        if metrics.category_distribution.get("重复", 0) > 0:
+            recs.append(f"检测到 {metrics.category_distribution['重复']} 处重复台词/句式，建议去重或改写变体")
         return recs
 
     def _generate_improvement_suggestions(self, hits: List[ClicheHit]) -> List[str]:

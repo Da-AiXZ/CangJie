@@ -456,57 +456,65 @@ class _ComposerDockState extends State<ComposerDock> {
                         ),
                       ),
                       const SizedBox(width: 4),
-                      SpringTap(
-                        onTap: c.toggleAttachMenu,
-                        pressedScale: 0.88,
-                        child: const SizedBox(
-                          width: 38,
-                          height: 38,
-                          child: Icon(
-                            Icons.add_rounded,
-                            size: 22,
-                            color: Color(0xFF33333D),
+                      Semantics(
+                        button: true,
+                        label: '添加附件',
+                        child: SpringTap(
+                          onTap: c.toggleAttachMenu,
+                          pressedScale: 0.88,
+                          child: const SizedBox(
+                            width: 38,
+                            height: 38,
+                            child: Icon(
+                              Icons.add_rounded,
+                              size: 22,
+                              color: Color(0xFF33333D),
+                            ),
                           ),
                         ),
                       ),
                       const SizedBox(width: 6),
-                      SpringTap(
-                        onTap: c.isSending
-                            ? c.cancelActiveTurn
-                            : (hasInput ? _handleSend : null),
-                        pressedScale: 0.88,
-                        child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 240),
-                          curve: CangjieCurves.ease,
-                          width: 44,
-                          height: 44,
-                          decoration: BoxDecoration(
-                            color: (hasInput || c.isSending)
-                                ? CangjieColors.darkBtn
-                                : const Color.fromRGBO(0, 0, 0, 0.09),
-                            shape: BoxShape.circle,
-                            boxShadow: (hasInput || c.isSending)
-                                ? const [
-                                    BoxShadow(
-                                      color: Color.fromRGBO(0, 0, 0, 0.18),
-                                      blurRadius: 12,
-                                      offset: Offset(0, 4),
-                                    ),
-                                  ]
-                                : null,
+                      Semantics(
+                        button: true,
+                        label: c.isSending ? '停止生成' : '发送消息',
+                        child: SpringTap(
+                          onTap: c.isSending
+                              ? c.cancelActiveTurn
+                              : (hasInput ? _handleSend : null),
+                          pressedScale: 0.88,
+                          child: AnimatedContainer(
+                            duration: const Duration(milliseconds: 240),
+                            curve: CangjieCurves.ease,
+                            width: 44,
+                            height: 44,
+                            decoration: BoxDecoration(
+                              color: (hasInput || c.isSending)
+                                  ? CangjieColors.darkBtn
+                                  : const Color.fromRGBO(0, 0, 0, 0.09),
+                              shape: BoxShape.circle,
+                              boxShadow: (hasInput || c.isSending)
+                                  ? const [
+                                      BoxShadow(
+                                        color: Color.fromRGBO(0, 0, 0, 0.18),
+                                        blurRadius: 12,
+                                        offset: Offset(0, 4),
+                                      ),
+                                    ]
+                                  : null,
+                            ),
+                            alignment: Alignment.center,
+                            child: c.isSending
+                                ? const Icon(
+                                    Icons.stop_rounded,
+                                    size: 20,
+                                    color: Colors.white,
+                                  )
+                                : const CangjieIcon(
+                                    'send_up',
+                                    size: 20,
+                                    color: Colors.white,
+                                  ),
                           ),
-                          alignment: Alignment.center,
-                          child: c.isSending
-                              ? const Icon(
-                                  Icons.stop_rounded,
-                                  size: 20,
-                                  color: Colors.white,
-                                )
-                              : const CangjieIcon(
-                                  'send_up',
-                                  size: 20,
-                                  color: Colors.white,
-                                ),
                         ),
                       ),
                     ],

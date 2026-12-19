@@ -128,22 +128,26 @@ class _ChatAreaState extends State<ChatArea> {
             padding: const EdgeInsets.symmetric(horizontal: 14),
             child: Row(
               children: [
-                SpringTap(
-                  onTap: c.openLeftDrawer,
-                  pressedScale: 0.90,
-                  child: Container(
-                    width: 44,
-                    height: 44,
-                    decoration: BoxDecoration(
-                      color: CangjieColors.surface,
-                      shape: BoxShape.circle,
-                      border: Border.all(
-                        color: const Color.fromRGBO(0, 0, 0, 0.03),
+                Semantics(
+                  button: true,
+                  label: '打开书库与会话',
+                  child: SpringTap(
+                    onTap: c.openLeftDrawer,
+                    pressedScale: 0.90,
+                    child: Container(
+                      width: 44,
+                      height: 44,
+                      decoration: BoxDecoration(
+                        color: CangjieColors.surface,
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: const Color.fromRGBO(0, 0, 0, 0.03),
+                        ),
+                        boxShadow: CangjieShadows.pill,
                       ),
-                      boxShadow: CangjieShadows.pill,
+                      alignment: Alignment.center,
+                      child: const CangjieIcon('menu_left', size: 22),
                     ),
-                    alignment: Alignment.center,
-                    child: const CangjieIcon('menu_left', size: 22),
                   ),
                 ),
                 const SizedBox(width: 10),
@@ -175,31 +179,39 @@ class _ChatAreaState extends State<ChatArea> {
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      SpringTap(
-                        onTap: () => c.createNewConversation(),
-                        pressedScale: 0.93,
-                        child: Container(
-                          width: 44,
-                          height: 38,
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(19),
+                      Semantics(
+                        button: true,
+                        label: '新建对话',
+                        child: SpringTap(
+                          onTap: () => c.createNewConversation(),
+                          pressedScale: 0.93,
+                          child: Container(
+                            width: 44,
+                            height: 38,
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(19),
+                            ),
+                            alignment: Alignment.center,
+                            child: const CangjieIcon('new_chat', size: 23),
                           ),
-                          alignment: Alignment.center,
-                          child: const CangjieIcon('new_chat', size: 23),
                         ),
                       ),
                       const SizedBox(width: 2),
-                      SpringTap(
-                        onTap: c.openRightDrawer,
-                        pressedScale: 0.93,
-                        child: Container(
-                          width: 44,
-                          height: 38,
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(19),
+                      Semantics(
+                        button: true,
+                        label: '打开写作引擎台',
+                        child: SpringTap(
+                          onTap: c.openRightDrawer,
+                          pressedScale: 0.93,
+                          child: Container(
+                            width: 44,
+                            height: 38,
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(19),
+                            ),
+                            alignment: Alignment.center,
+                            child: const CangjieIcon('dots_h', size: 19),
                           ),
-                          alignment: Alignment.center,
-                          child: const CangjieIcon('dots_h', size: 19),
                         ),
                       ),
                     ],
