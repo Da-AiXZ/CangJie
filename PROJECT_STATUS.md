@@ -1,4 +1,4 @@
-# 仓颉项目当前状态与问题记录（2026-12-19）
+# 仓颉项目当前状态与问题记录（2026-12-23）
 
 本文档记录截至本次全仓代码审查与修复整理时，已完成的功能、最近一次自动化验证与构建结果、真机状态，以及尚未解决的已知问题、待跟进优化项和未测路径。
 
@@ -37,7 +37,7 @@
 - 修复 `autopilot_planning.py` 与 `variable_projection.py` 对 `worldbuilding` / `locations` / `characters` 变量的绑定与解包。
 - 修复 `macro_planning_delegate.py`、`autopilot_routes.py` 与 `autopilot_recovery_policy.py` 中 `target_chapters` 同步、已有卷/幕/章蓝图恢复、及已完成小说扩写目标章数后的恢复路径；在 `audit_delegate.py` 强制执行 `max_auto_chapters` 单批停机而不覆盖整书目标章数。
 - 修复 `context_brief.py` 与 `context_budget_allocator.py`，将用户锁定的核心铁律（`special_requirements`）稳定注入章节生成上下文。
-- Android 侧 `ProotRuntimeService.kt` 当前版本号已升至 **`0.3.19-arm64-tawc1`**（使用 `tawcroot` / PRoot 同时托管 PlotPilot `:8005` 与 DSH `:3080`，覆盖升级保留用户数据）。
+- Android 侧 `ProotRuntimeService.kt` 当前版本号已升至 **`0.3.21-arm64-tawc2`**（使用 `tawcroot` / PRoot 同时托管 PlotPilot `:8005` 与 DSH `:3080`，覆盖升级保留用户数据）。
 
 ### 1.4 2026-12-20 真书实写（《灰塔抄梦录》）、延迟优化与包体瘦身（`0.3.16` → `0.3.19`）
 - **真书实写**：在 Release 包上用真实 `deepseek-flash` 连写 2 批（`batch_chapters=2` × 2），产出 4 章 / `7,204` 字并逐字审校。
@@ -49,16 +49,32 @@
   5. **思考延迟与 UI 优化（对标 `ccch1mneyyy/dsh-go`）**：`live_cangjie_gateway.dart` 已连接时跳过 MethodChannel `getStatus()`、合并并发 `selectModel`、移除阻塞发包的 `snapshotReady.timeout(500ms)`、增加 `[CJ_LAT]` 毫秒埋点；`cangjie_controller.dart` 首个非空思考块立即 flush 并移除死代码 `LocalMockGateway`；`chat_area.dart` 修复双 `思考` 行与正文流式期间末尾 `正在推演 •••`、`开始推演…` 左对齐、尾部截断 420 字符提速。
   6. **历史冗余清理与 `.cjbin` 瘦身**：`git rm` 跟踪冗余（`aitext.lock`, `.mignore`, `design-qa*`, `audit/` 21 文件, 4 个损坏旧脚本），删本地 `tools/`（14.69 MB）、`logs/plotpilot.log`、`__pycache__` 及 `500` 个 `.tsbuildinfo`（`42.41 MB`）；`pack_backends.py` 新增 `PLOTPILOT_SKIP_ROOT_DIRS`（仅排除根目录，保留 `application/audit/` 与 `scripts/start_daemon.py`），`cangjie-backends.cjbin` 从 `78.99 MB` 降至 **`51.11 MB`**，Release APK 降至 **`186.14 MB`**。
 
+### 1.5 2026-12-22 干净基线回退（`0.3.21-clean`）与官方 `PlotPilot-4.8.1` 核对记录
+- **回退结果**：`main` 分支已将 `plotpilot-kernel/` 干净还原至 `71bf3a6d`（`0.3.20`），移除 `0.3.21`–`0.3.26` 的缓存魔改、`cangjie_engine/` 旁路与工作区实验文件；同时完整保留了 `8cb9a3e7`（`0.3.21`）中 `plotpilot-kernel/` 之外的全部 8 个文件（`immersive_reader_page.dart`、`cangjie_controller.dart`、`live_cangjie_gateway.dart`、`plotpilot_client.dart`、`chat_area.dart`、`widget_test.dart`、`runtime-proot/scripts/build_release.ps1`、`ProotRuntimeService.kt`）。原 `0.3.26`（`4a94d893`）仅保留在本地备份分支 `backup/pre-clean-0.3.26`（不推送远端）。
+- **与官方 `PlotPilot-4.8.1.zip` 逐字节核对**：
+  - 总量（`zip=1,944`，`git=1,907`）：`1,843` 个文件逐字节完全一致、`61` 个有内容差异（`37` 个在 `da7e29b8` 建仓前已改，`24` 个在 `0.3.11`–`0.3.20` 新增）、`3` 个新增文件、`40` 个已清理的非运行期文档/截图/Windows 脚本。
+  - **全部核心引擎模块与官方 `4.8.1` 逐字节 `IDENTICAL`**：`engine/pipeline/base.py`、`context_builder.py`、`context_budget_models.py`、`recent_chapter_context.py`、`memory_engine.py`、`volume_summary_service.py`、`chapter_preplanning_service.py`、`application/governance/service.py`、`memory_orchestrator_impl.py`、`chapter-prose-generation/{system,user}.md`；`context_budget_allocator.py` 保留官方 `8000 / 5000` 配额不变，仅修了 token 加权公式、拼入 `special_requirements` 与传入 `novel_repository`。
+  - 其余差异归为两类：`45` 个文件 + `tests/unit/test_cangjie_review_fixes.py` 属仓颉手机端 / PRoot 适配与实机 bugfix；剩余 `16` 个文件 + `2` 个新增文件属建仓前（`da7e29b8`）就已带入的轻量 KV 缓存补丁（详见下条）。
+- **建仓前（`da7e29b8`）轻量 KV 缓存补丁记录（现状保留，待后续决定是否清理/重构）**：
+  - **涉及文件**：新增 `infrastructure/ai/prompt_cache.py`、`tests/unit/infrastructure/ai/test_prompt_kv_cache.py`；修改 `domain/ai/value_objects/{prompt,token_usage}.py`、`domain/ai/services/llm_service.py`、`infrastructure/ai/provider_factory.py`、`infrastructure/ai/providers/{anthropic,openai}_provider.py`、`interfaces/api/v1/workbench/llm_control.py`、`engine/pipeline/prose_composer.py`、`application/world/services/chapter_narrative_sync.py`、`application/analyst/services/{tension_scoring_service,llm_voice_analysis_service}.py`、`application/audit/services/chapter_ai_review_service.py`、`infrastructure/ai/prompt_packages/nodes/{chapter-narrative-sync,tension-scoring}/{system,user}.md`。
+  - **默认开关策略**：`prompt_cache_enabled=True`、`intra_chapter_prefix_cache=True`、`cross_chapter_static_prefix_cache=False`（跨章默认关闭）。
+  - **实际影响**：
+    1. **正文生成零影响**（默认配置下 `reorder_chapter_prose_prompt_if_enabled()` 原样返回，正文 Prompt 与官方 `4.8.1` 一致）。
+    2. **章后 4 个分析节点仅重排位置不删信息**：将 `{foreshadow_context}` 与 `{prev_tension}` 从 `system` 移到 `user` 末尾，并统一将 `【待分析章节正文】` 置前；顺带修复了官方 `4.8.1` 中 `chapter-narrative-sync/user.md` 重复传入两次 `{content}` 的笔误。
+    3. **传输层与收益局限**：增加 Anthropic `cache_control: ephemeral`、OpenAI 可选 `prompt_cache_key` 及 `/api/v1/llm-control/kv-cache` 统计；但因 4 个分析节点仍各自使用不同 `system` 提示词，在从 token 0 匹配的厂商（DeepSeek / OpenAI）下跨步骤几乎无法互相复用正文缓存。
+  - **风险警示**：**切勿在当前 `0.3.20` 内核手动开启 `cross_chapter_static_prefix_cache=True`**——该版 `reorder_chapter_prose_prompt_if_enabled()` 仅保留 `character_context`、`continuity_context`、`chapter_outline`、`target_words`，开启后会丢失 `story_context`（治理预算、到期伏笔、世界观等）。
+
 ---
 
 ## 2. 最近一次本地自动化测试与构建结果
 
-- **Flutter 静态检查**（`flutter analyze --no-pub`）：`No issues found!`
-- **Flutter 测试**（`flutter test --no-pub`）：**`27` 项全部通过**（`widget_test.dart` 已更新为断言流式思考期间无重复 `'正在推演 '` 占位行）。
+- **Flutter 静态检查**（`flutter analyze --no-pub`，`0.3.21-clean`）：`No issues found!`
+- **Flutter 测试**（`flutter test --no-pub`，`0.3.21-clean`）：**`30 / 30` 全部通过**。
 - **`dsh-cangjie` 构建与 Vitest**：`vitest run packages/cangjie`（`0.3.16` 验证）`3` 文件 `14` 项通过；本轮未改 `dsh-cangjie` 源码，清理 `500` 个 `.tsbuildinfo`（`42.41 MB`）。
-- **`plotpilot-kernel` Pytest**（`F:\toolchain\plotpilot-venv\Scripts\python.exe`）：`test_cangjie_review_fixes.py` **`28 passed`**（新增状态/三元组 DB 校准、地点后缀白名单、非人名过滤、`断句体` 检测单测）。
-- **运行时打包**：`cangjie-backends.cjbin` **`51.11 MB`**（`plotpilot_files=1133, dsh_files=20758, helper_files=1`，已断言含 `application/audit` 与 `start_daemon.py` 且零桌面冗余）。
-- **Android Release APK 构建**：**`186.14 MB`**（调试密钥回退签名；`400.68 MB` Debug → `214.02 MB` `0.3.16` Release → `186.14 MB` `0.3.19` 精简 Release），已覆盖安装至 `d90f55ad`。
+- **`plotpilot-kernel` Pytest**（`F:\toolchain\plotpilot-venv\Scripts\python.exe`，`0.3.21-clean`）：`test_prompt_kv_cache.py` + `test_cangjie_review_fixes.py` 共 **`35 / 35` 通过**。
+- **运行时打包与 APK**：以下包体数据来自 `0.3.19` 构建；`0.3.21-clean` 尚未重新打包 APK（待确认后按需执行）：
+  - `cangjie-backends.cjbin` **`51.11 MB`**（`plotpilot_files=1133, dsh_files=20758, helper_files=1`，已断言含 `application/audit` 与 `start_daemon.py` 且零桌面冗余）。
+  - Android Release APK：**`186.14 MB`**（调试密钥回退签名；`400.68 MB` Debug → `214.02 MB` `0.3.16` Release → `186.14 MB` `0.3.19` 精简 Release），已覆盖安装至 `d90f55ad`。
 
 ---
 
