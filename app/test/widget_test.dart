@@ -825,6 +825,8 @@ void main() {
     final paneBox = tester.getSize(scrollAncestor.first);
     expect(paneBox.height, lessThan(220.0));
   });
+
+  _registerWave4Tests();
 }
 
 class _FakeRefreshGateway extends LiveCangjieGateway {
@@ -874,4 +876,53 @@ class _FakeRefreshGateway extends LiveCangjieGateway {
       plotPilotCacheHitRate: 0.0,
     );
   }
+}
+
+void _registerWave4Tests() {
+  test('detectSettingChangeRisk flags timeline, character, and fact edits', () {
+    SharedPreferences.setMockInitialValues({});
+    final c = CangjieController(enableLiveRuntime: false);
+    c.characters.add(const CharacterProfile(
+      id: 'c1',
+      name: '顾砚',
+      roleSummary: '主角',
+      tags: [],
+      c1: Color(0xFF000000),
+      c2: Color(0xFF333333),
+      voiceStyle: '冷静',
+      psycheState: '克制',
+      povBoundary: '限知',
+    ));
+    expect(c.detectSettingChangeRisk('三年前他来到灰塔。', '七年前他来到灰塔。'), isTrue);
+    expect(c.detectSettingChangeRisk('他推门进屋。', '顾砚推门进屋。'), isTrue);
+    expect(c.detectSettingChangeRisk('灯光微微晃动。', '昏黄的灯火轻轻晃动。'), isFalse);
+    c.dispose();
+  });
+
+  testWidgets('Long 12k thinking uses chunked list and shows translate button when finished',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final c = CangjieController(enableLiveRuntime: false);
+    final longThink = List.generate(180, (i) => 'Step $i: evaluate plot tension and character hook.').join('\n');
+    c.activeConversation.messages.add(ChatMessage(
+      id: 'm_long_think',
+      role: MessageRole.assistant,
+      traces: [
+        TraceEntry(
+          id: 't_long',
+          kind: TraceKind.thinking,
+          title: '思考',
+          excerpt: 'Step 0: evaluate plot tension…',
+          thinkContent: longThink,
+          isOpen: true,
+          isStreaming: false,
+        ),
+      ],
+    ));
+    await tester.pumpWidget(MaterialApp(home: HomeShell(controller: c)));
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(find.text('译为中文'), findsOneWidget);
+    expect(find.byType(ListView), findsWidgets);
+    c.dispose();
+  });
 }

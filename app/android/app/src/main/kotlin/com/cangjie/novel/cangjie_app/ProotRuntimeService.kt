@@ -143,7 +143,7 @@ class ProotRuntimeService : Service() {
     companion object {
         private const val CHANNEL_ID = "cangjie_proot_runtime"
         private const val NOTIF_ID = 4101
-        private const val RUNTIME_VERSION = "0.3.20-arm64-tawc1"
+        private const val RUNTIME_VERSION = "0.3.21-arm64-tawc2"
         private const val MAX_RESTARTS = 6
         private val ANSI_REGEX = Regex("""\u001B\[[0-9;]*[A-Za-z]""")
         private val TOKEN_REGEX = Pattern.compile(

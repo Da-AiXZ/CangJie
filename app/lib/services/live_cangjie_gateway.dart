@@ -1135,11 +1135,25 @@ class LiveCangjieGateway {
       );
     }).toList();
 
+    final charIdToName = <String, String>{
+      for (final ch in characters)
+        if (ch.id.trim().isNotEmpty && ch.name.trim().isNotEmpty)
+          ch.id.trim(): ch.name.trim(),
+    };
+    String resolveTripleLabel(String raw) {
+      final trimmed = raw.trim();
+      return charIdToName[trimmed] ?? trimmed;
+    }
+
     final triplesRaw = results[6] as List<Map<String, dynamic>>;
     final triples = triplesRaw.map((t) {
-      final subj = (t['subject'] ?? t['subject_id'] ?? t['subject_name'] ?? '').toString();
+      final subj = resolveTripleLabel(
+        (t['subject'] ?? t['subject_id'] ?? t['subject_name'] ?? '').toString(),
+      );
       final rel = (t['predicate'] ?? t['relation'] ?? '').toString();
-      final obj = (t['object'] ?? t['object_id'] ?? t['object_name'] ?? '').toString();
+      final obj = resolveTripleLabel(
+        (t['object'] ?? t['object_id'] ?? t['object_name'] ?? '').toString(),
+      );
       return KnowledgeTriple(
         id: (t['id'] as String?) ?? '${subj}_$obj',
         subject: subj,

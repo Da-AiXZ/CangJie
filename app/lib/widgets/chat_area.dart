@@ -979,6 +979,9 @@ class _AiMessageWidget extends StatelessWidget {
             child: _TraceRowWidget(
               trace: trace,
               onToggle: () => controller.toggleTraceOpen(message, trace.id),
+              onTranslate: trace.kind == TraceKind.thinking
+                  ? controller.translateThinkingText
+                  : null,
             ),
           ),
         );
@@ -1402,8 +1405,13 @@ class _CappedScrollPaneState extends State<_CappedScrollPane> {
 class _TraceRowWidget extends StatefulWidget {
   final TraceEntry trace;
   final VoidCallback onToggle;
+  final Future<String?> Function(String)? onTranslate;
 
-  const _TraceRowWidget({required this.trace, required this.onToggle});
+  const _TraceRowWidget({
+    required this.trace,
+    required this.onToggle,
+    this.onTranslate,
+  });
 
   @override
   State<_TraceRowWidget> createState() => _TraceRowWidgetState();
@@ -1412,6 +1420,9 @@ class _TraceRowWidget extends StatefulWidget {
 class _TraceRowWidgetState extends State<_TraceRowWidget> {
   bool _justOpened = false;
   bool _contentGrew = false;
+  String? _translatedText;
+  bool _showingTranslated = false;
+  bool _translating = false;
 
   @override
   void didUpdateWidget(covariant _TraceRowWidget oldWidget) {
@@ -1591,21 +1602,83 @@ class _TraceRowWidgetState extends State<_TraceRowWidget> {
     switch (widget.trace.kind) {
       case TraceKind.thinking:
         final thinkText = widget.trace.thinkContent ?? '';
+        final displayText =
+            (_showingTranslated && (_translatedText?.isNotEmpty ?? false))
+                ? _translatedText!
+                : thinkText;
+        final canTranslate = !widget.trace.isStreaming &&
+            thinkText.trim().isNotEmpty &&
+            widget.onTranslate != null;
+        final useChunkedList = displayText.length > 2400;
+        final style = const TextStyle(
+          fontSize: 13,
+          height: 1.75,
+          color: Color(0xFF41414B),
+        );
         return Padding(
           padding: const EdgeInsets.fromLTRB(25, 1, 2, 10),
-          child: _CappedScrollPane(
-            maxHeight: 13.0 * 1.75 * 6,
-            autoFollowBottom: widget.trace.isStreaming,
-            resetToBottomTrigger: widget.trace.isOpen && _justOpened,
-            contentChanged: _contentGrew,
-            child: Text(
-              thinkText.isEmpty && widget.trace.isStreaming ? '正在生成思考内容…' : thinkText,
-              style: const TextStyle(
-                fontSize: 13,
-                height: 1.75,
-                color: Color(0xFF41414B),
-              ),
-            ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (useChunkedList)
+                _ChunkedThinkingList(
+                  text: displayText,
+                  maxHeight: 13.0 * 1.75 * 6,
+                  style: style,
+                  autoFollowBottom: widget.trace.isStreaming,
+                )
+              else
+                _CappedScrollPane(
+                  maxHeight: 13.0 * 1.75 * 6,
+                  autoFollowBottom: widget.trace.isStreaming,
+                  resetToBottomTrigger: widget.trace.isOpen && _justOpened,
+                  contentChanged: _contentGrew,
+                  child: Text(
+                    displayText.isEmpty && widget.trace.isStreaming
+                        ? '正在生成思考内容…'
+                        : displayText,
+                    style: style,
+                  ),
+                ),
+              if (canTranslate) ...[
+                const SizedBox(height: 6),
+                GestureDetector(
+                  onTap: () async {
+                    if (_translating) return;
+                    if (_translatedText != null) {
+                      setState(() => _showingTranslated = !_showingTranslated);
+                      return;
+                    }
+                    setState(() => _translating = true);
+                    final res = await widget.onTranslate!(thinkText);
+                    if (!mounted) return;
+                    setState(() {
+                      _translating = false;
+                      if (res != null && res.trim().isNotEmpty) {
+                        _translatedText = res.trim();
+                        _showingTranslated = true;
+                      }
+                    });
+                  },
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: const Color.fromRGBO(0, 0, 0, 0.045),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      _translating
+                          ? '翻译中…'
+                          : (_showingTranslated ? '查看原文' : '译为中文'),
+                      style: const TextStyle(
+                        fontSize: 11,
+                        color: Color(0xFF6B6B77),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ],
           ),
         );
       case TraceKind.tool:
@@ -1736,6 +1809,95 @@ class _TraceRowWidgetState extends State<_TraceRowWidget> {
   }
 }
 
+/// Chunked scrollable list for very long thinking text (>2400 chars) so
+/// streaming updates only lay out visible paragraphs instead of one giant Text.
+class _ChunkedThinkingList extends StatefulWidget {
+  final String text;
+  final double maxHeight;
+  final TextStyle style;
+  final bool autoFollowBottom;
+
+  const _ChunkedThinkingList({
+    required this.text,
+    required this.maxHeight,
+    required this.style,
+    required this.autoFollowBottom,
+  });
+
+  @override
+  State<_ChunkedThinkingList> createState() => _ChunkedThinkingListState();
+}
+
+class _ChunkedThinkingListState extends State<_ChunkedThinkingList> {
+  final ScrollController _sc = ScrollController();
+  List<String> _chunks = const [];
+  String _lastText = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _rechunk();
+  }
+
+  @override
+  void didUpdateWidget(covariant _ChunkedThinkingList oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.text != _lastText) {
+      _rechunk();
+      if (widget.autoFollowBottom) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _sc.hasClients) {
+            _sc.jumpTo(_sc.position.maxScrollExtent);
+          }
+        });
+      }
+    }
+  }
+
+  void _rechunk() {
+    _lastText = widget.text;
+    final rawLines = widget.text.split('\n');
+    final buf = StringBuffer();
+    final out = <String>[];
+    for (final line in rawLines) {
+      if (buf.length > 0 && buf.length + line.length > 360) {
+        out.add(buf.toString());
+        buf.clear();
+      }
+      if (buf.isNotEmpty) buf.writeln();
+      buf.write(line);
+    }
+    if (buf.isNotEmpty) out.add(buf.toString());
+    _chunks = out.isEmpty ? [widget.text] : out;
+  }
+
+  @override
+  void dispose() {
+    _sc.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxHeight: widget.maxHeight),
+      child: Scrollbar(
+        controller: _sc,
+        child: ListView.builder(
+          controller: _sc,
+          shrinkWrap: true,
+          padding: EdgeInsets.zero,
+          itemCount: _chunks.length,
+          itemBuilder: (context, index) => Text(
+            _chunks[index],
+            style: widget.style,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// Right-to-left LED ticker marquee for live streaming thinking summary;
 /// velocity scales smoothly with live thinking token throughput.
 class _ThinkingLedTicker extends StatefulWidget {
@@ -1749,21 +1911,33 @@ class _ThinkingLedTicker extends StatefulWidget {
 
 class _ThinkingLedTickerState extends State<_ThinkingLedTicker>
     with SingleTickerProviderStateMixin {
+  static final RegExp _wsRe = RegExp(r'\s+');
+  static const TextStyle _style = TextStyle(
+    fontSize: 12.5,
+    height: 1.3,
+    color: Color(0xFFA2A2AE),
+  );
+  static const LinearGradient _fadeGradient = LinearGradient(
+    begin: Alignment.centerLeft,
+    end: Alignment.centerRight,
+    stops: [0.0, 0.08, 0.94, 1.0],
+    colors: [
+      Color(0x00000000),
+      Color(0xFF000000),
+      Color(0xFF000000),
+      Color(0x22000000),
+    ],
+  );
+
   late final Ticker _ticker;
+  final ValueNotifier<double> _scrollX = ValueNotifier<double>(0.0);
   Duration _lastElapsed = Duration.zero;
-  double _scrollX = 0.0;
   double _measuredTextW = 0.0;
   double _viewportW = 0.0;
   double _speedPxPerSec = 82.0;
   String _singleLine = '推演中…';
   int _lastRawLen = 0;
   DateTime _lastDeltaAt = DateTime.now();
-
-  static const TextStyle _style = TextStyle(
-    fontSize: 12.5,
-    height: 1.3,
-    color: Color(0xFFA2A2AE),
-  );
 
   @override
   void initState() {
@@ -1781,12 +1955,13 @@ class _ThinkingLedTickerState extends State<_ThinkingLedTicker>
   }
 
   void _syncText(String raw) {
-    final normalized = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
-    // Tail-slice long thoughts (matching dsh-go ThinkingTicker) to keep layout fast.
+    // Tail-slice raw text BEFORE regex normalization to avoid O(N) scans on 50k+ CoT.
+    final tail = raw.length > 640 ? raw.substring(raw.length - 640) : raw;
+    final normalized = tail.replaceAll(_wsRe, ' ').trim();
     final sliced = normalized.length > 420
         ? normalized.substring(normalized.length - 420)
         : normalized;
-    _singleLine = sliced.isEmpty ? '开始推演…' : sliced;
+    final nextLine = sliced.isEmpty ? '开始推演…' : sliced;
     final now = DateTime.now();
     final deltaChars = (raw.length - _lastRawLen).clamp(0, 5000);
     _lastRawLen = raw.length;
@@ -1795,17 +1970,19 @@ class _ThinkingLedTickerState extends State<_ThinkingLedTicker>
     _lastDeltaAt = now;
     if (deltaChars > 0) {
       final charsPerSec = deltaChars / dtSec;
-      // Faster token output proportionally accelerates the marquee speed.
       final targetSpeed = (72.0 + charsPerSec * 14.0).clamp(72.0, 420.0);
       _speedPxPerSec = _speedPxPerSec * 0.55 + targetSpeed * 0.45;
     }
-    final tp = TextPainter(
-      text: TextSpan(text: _singleLine, style: _style),
-      maxLines: 1,
-      textDirection: TextDirection.ltr,
-    )..layout();
-    _measuredTextW = tp.width;
-    tp.dispose();
+    if (nextLine != _singleLine) {
+      _singleLine = nextLine;
+      final tp = TextPainter(
+        text: TextSpan(text: _singleLine, style: _style),
+        maxLines: 1,
+        textDirection: TextDirection.ltr,
+      )..layout();
+      _measuredTextW = tp.width;
+      tp.dispose();
+    }
   }
 
   void _onTick(Duration elapsed) {
@@ -1816,14 +1993,13 @@ class _ThinkingLedTickerState extends State<_ThinkingLedTicker>
     _lastElapsed = elapsed;
 
     final overflow = max(0.0, _measuredTextW - _viewportW);
-    if (overflow > _scrollX + 0.5) {
-      // Catch-up boost prevents falling behind on long bursts while preserving
-      // smooth right-to-left scrolling.
-      final backlog = overflow - _scrollX;
+    final cur = _scrollX.value;
+    if (overflow > cur + 0.5) {
+      final backlog = overflow - cur;
       final effectiveSpeed = max(_speedPxPerSec, backlog * 3.2);
-      final next = min(overflow, _scrollX + effectiveSpeed * dt);
-      if ((next - _scrollX).abs() > 0.2 && mounted) {
-        setState(() => _scrollX = next);
+      final next = min(overflow, cur + effectiveSpeed * dt);
+      if ((next - cur).abs() > 0.2 && mounted) {
+        _scrollX.value = next;
       }
     } else if ((_speedPxPerSec - 76.0).abs() > 2.0) {
       _speedPxPerSec = max(76.0, _speedPxPerSec - 120.0 * dt);
@@ -1833,6 +2009,7 @@ class _ThinkingLedTickerState extends State<_ThinkingLedTicker>
   @override
   void dispose() {
     _ticker.dispose();
+    _scrollX.dispose();
     super.dispose();
   }
 
@@ -1841,44 +2018,42 @@ class _ThinkingLedTickerState extends State<_ThinkingLedTicker>
     return LayoutBuilder(
       builder: (context, constraints) {
         _viewportW = constraints.maxWidth.isFinite ? constraints.maxWidth : 180.0;
-        final double dx;
-        if (_singleLine == '开始推演…') {
-          dx = 0.0;
-        } else if (_measuredTextW <= _viewportW) {
-          // Characters appear at the right edge and glide leftward as text grows.
-          dx = _viewportW - _measuredTextW;
-        } else {
-          final maxScroll = _measuredTextW - _viewportW;
-          final clampedScroll = _scrollX.clamp(0.0, maxScroll);
-          dx = -clampedScroll;
-        }
-        return SizedBox(
-          height: 18,
-          child: ShaderMask(
-            shaderCallback: (bounds) => const LinearGradient(
-              begin: Alignment.centerLeft,
-              end: Alignment.centerRight,
-              stops: [0.0, 0.08, 0.94, 1.0],
-              colors: [
-                Color(0x00000000),
-                Color(0xFF000000),
-                Color(0xFF000000),
-                Color(0x22000000),
-              ],
-            ).createShader(bounds),
-            blendMode: BlendMode.dstIn,
-            child: ClipRect(
-              child: OverflowBox(
-                alignment: Alignment.centerLeft,
-                minWidth: 0,
-                maxWidth: double.infinity,
-                child: Transform.translate(
-                  offset: Offset(dx, 0),
-                  child: Text(
-                    _singleLine,
-                    softWrap: false,
-                    maxLines: 1,
-                    style: _style,
+        return RepaintBoundary(
+          child: SizedBox(
+            height: 18,
+            child: ShaderMask(
+              shaderCallback: (bounds) => _fadeGradient.createShader(bounds),
+              blendMode: BlendMode.dstIn,
+              child: ClipRect(
+                child: OverflowBox(
+                  alignment: Alignment.centerLeft,
+                  minWidth: 0,
+                  maxWidth: double.infinity,
+                  child: ValueListenableBuilder<double>(
+                    valueListenable: _scrollX,
+                    builder: (context, scrollVal, child) {
+                      final double dx;
+                      if (_singleLine == '开始推演…') {
+                        dx = 0.0;
+                      } else if (_measuredTextW <= _viewportW) {
+                        dx = _viewportW - _measuredTextW;
+                      } else {
+                        final maxScroll = _measuredTextW - _viewportW;
+                        dx = -scrollVal.clamp(0.0, maxScroll);
+                      }
+                      return Transform.translate(
+                        offset: Offset(dx, 0),
+                        child: child,
+                      );
+                    },
+                    child: RepaintBoundary(
+                      child: Text(
+                        _singleLine,
+                        softWrap: false,
+                        maxLines: 1,
+                        style: _style,
+                      ),
+                    ),
                   ),
                 ),
               ),

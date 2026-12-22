@@ -51,6 +51,8 @@ class _NovelWorkspaceState {
 class _LiveSegmentState {
   final List<TraceEntry> traces = [];
   final Map<String, StringBuffer> stepThinkBufs = {};
+  final Map<String, String> stepThinkExcerpts = {};
+  final Set<String> dirtyThinkKeys = {};
   final Map<String, StringBuffer> toolInputBufs = {};
   final StringBuffer answerBuf = StringBuffer();
   List<AnswerBlock> fallbackBlocks = const [];
@@ -1123,6 +1125,30 @@ class CangjieController extends ChangeNotifier {
           blocks = seg.fallbackBlocks;
         }
         if (seg.traces.isEmpty && blocks.isEmpty) continue;
+        // 仅在 flush 时对脏思考缓冲区执行一次 toString()，避免流式长思考 O(N^2) 拷贝
+        if (seg.dirtyThinkKeys.isNotEmpty) {
+          for (var i = 0; i < seg.traces.length; i++) {
+            final t = seg.traces[i];
+            if (seg.dirtyThinkKeys.contains(t.id)) {
+              final buf = seg.stepThinkBufs[t.id];
+              final full = buf?.toString() ?? t.thinkContent ?? '';
+              final excerpt = seg.stepThinkExcerpts[t.id] ?? t.excerpt;
+              seg.traces[i] = TraceEntry(
+                id: t.id,
+                kind: t.kind,
+                title: t.title,
+                excerpt: excerpt,
+                thinkContent: full,
+                toolInput: t.toolInput,
+                toolOutput: t.toolOutput,
+                completedTasks: t.completedTasks,
+                isOpen: _openTraceKeys.contains('$aiId::${t.id}'),
+                isStreaming: t.isStreaming,
+              );
+            }
+          }
+          seg.dirtyThinkKeys.clear();
+        }
         for (final t in seg.traces) {
           t.isOpen = _openTraceKeys.contains('$aiId::${t.id}');
         }
@@ -1150,23 +1176,38 @@ class CangjieController extends ChangeNotifier {
       notifyListeners();
     }
 
+    final wsRe = RegExp(r'\s+');
+
+    String compactExcerpt(String raw) {
+      final head = raw.length > 220 ? raw.substring(0, 220) : raw;
+      final single = head.replaceAll(wsRe, ' ').trim();
+      return single.length > 52 ? '${single.substring(0, 52)}…' : single;
+    }
+
+    int flushIntervalMs() {
+      var maxThinkLen = 0;
+      for (final seg in segments) {
+        for (final buf in seg.stepThinkBufs.values) {
+          if (buf.length > maxThinkLen) maxThinkLen = buf.length;
+        }
+      }
+      if (maxThinkLen > 10000) return 160;
+      if (maxThinkLen > 2000) return 100;
+      return 36;
+    }
+
     void rebuildAiMessage({required bool typing, bool immediate = false}) {
       if (!typing || immediate) {
         flushAiMessageNow(typing: typing);
         return;
       }
       streamDirty = true;
-      _streamFlushTimer ??= Timer(const Duration(milliseconds: 36), () {
+      _streamFlushTimer ??= Timer(Duration(milliseconds: flushIntervalMs()), () {
         _streamFlushTimer = null;
         if (streamDirty && token == _streamToken) {
           flushAiMessageNow(typing: true);
         }
       });
-    }
-
-    String compactExcerpt(String raw) {
-      final single = raw.replaceAll('\n', ' ').replaceAll(RegExp(r'\s+'), ' ').trim();
-      return single.length > 52 ? '${single.substring(0, 52)}…' : single;
     }
 
     try {
@@ -1224,11 +1265,18 @@ class CangjieController extends ChangeNotifier {
             }
             final thinkKey = '${aiId}_s${segments.length}_think_${ev.id ?? activeStepId}';
             final buf = seg.stepThinkBufs.putIfAbsent(thinkKey, StringBuffer.new);
+            final prevLen = buf.length;
             if (ev.replace) {
               buf.clear();
+              seg.stepThinkExcerpts.remove(thinkKey);
             }
-            buf.write(ev.text ?? '');
-            final thinkText = buf.toString();
+            final chunkText = ev.text ?? '';
+            buf.write(chunkText);
+            final cachedExcerpt = seg.stepThinkExcerpts[thinkKey];
+            if (cachedExcerpt == null || cachedExcerpt.length < 48) {
+              final sample = buf.length <= 220 ? buf.toString() : (cachedExcerpt ?? compactExcerpt(chunkText));
+              seg.stepThinkExcerpts[thinkKey] = compactExcerpt(sample);
+            }
             final idx = seg.traces.indexWhere((t) => t.id == thinkKey);
             for (var i = 0; i < seg.traces.length; i++) {
               if (i != idx &&
@@ -1249,22 +1297,22 @@ class CangjieController extends ChangeNotifier {
                 );
               }
             }
+            final wasEmpty = prevLen == 0;
             final entry = TraceEntry(
               id: thinkKey,
               kind: TraceKind.thinking,
               title: '思考',
-              excerpt: compactExcerpt(thinkText),
-              thinkContent: thinkText,
+              excerpt: seg.stepThinkExcerpts[thinkKey] ?? '开始推演…',
+              thinkContent: idx >= 0 ? seg.traces[idx].thinkContent : '',
               isOpen: _openTraceKeys.contains('$aiId::$thinkKey'),
               isStreaming: !ev.replace,
             );
-            final wasEmpty =
-                idx < 0 || (seg.traces[idx].thinkContent ?? '').trim().isEmpty;
             if (idx >= 0) {
               seg.traces[idx] = entry;
             } else {
               seg.traces.add(entry);
             }
+            seg.dirtyThinkKeys.add(thinkKey);
             rebuildAiMessage(typing: true, immediate: ev.replace || wasEmpty);
           case 'tool_delta':
             stopTraces(seg, thinkingOnly: true);
@@ -2278,6 +2326,19 @@ class CangjieController extends ChangeNotifier {
   Future<void> _bootLiveRuntime() async {
     final lg = liveGateway;
     if (lg == null) return;
+    // 零 token TCP+TLS 预热（仅真机 Android 执行，避免干扰桌面/测试环境）。
+    if (_isAndroidHost()) {
+      unawaited(() async {
+        try {
+          final sock = await SecureSocket.connect(
+            'api.deepseek.com',
+            443,
+            timeout: const Duration(seconds: 3),
+          );
+          await sock.close();
+        } catch (_) {}
+      }());
+    }
     _askSub ??= lg.incomingAsks.listen((askEv) {
       if (_disposed) return;
       final prevEventId = _activeAskEventId;
@@ -2740,6 +2801,234 @@ class CangjieController extends ChangeNotifier {
     _workspaces['default'] = _NovelWorkspaceState();
     activeNovelId = 'default';
     activeConvId = 'c_default';
+  }
+
+  /// 使用用户当前已连接的模型执行一次轻量非流式任务（思考翻译 / 阅读页划词改写 / 设定变动判断）。
+  Future<String?> runLightweightAiTask({
+    required String system,
+    required String user,
+    int maxTokens = 2048,
+    double temperature = 0.25,
+  }) async {
+    ProviderConfig? provider;
+    String modelId = '';
+    final candidates = [routing.auxModel, routing.chatModel, routing.writerModel];
+    for (final spec in candidates) {
+      final trimmed = spec.trim();
+      if (trimmed.isEmpty) continue;
+      if (trimmed.contains('/')) {
+        final slash = trimmed.indexOf('/');
+        final pid = trimmed.substring(0, slash);
+        final mid = trimmed.substring(slash + 1);
+        final match = connectedProviders.where((p) => p.id == pid).firstOrNull;
+        if (match != null && mid.isNotEmpty) {
+          provider = match;
+          modelId = mid;
+          break;
+        }
+      }
+      for (final p in connectedProviders) {
+        if (p.models.any((m) => m.id == trimmed)) {
+          provider = p;
+          modelId = trimmed;
+          break;
+        }
+      }
+      if (provider != null) break;
+    }
+    if (provider == null && connectedProviders.isNotEmpty) {
+      provider = connectedProviders.first;
+      modelId = provider.models.isNotEmpty ? provider.models.first.id : '';
+    }
+    if (provider == null || modelId.isEmpty) {
+      showToast('请先在设置里配置可用的模型 API');
+      return null;
+    }
+    final apiKey = provider.apiKey.trim();
+    final isAnthropic = provider.protocol.toLowerCase() == 'anthropic';
+    final rawBase = provider.baseUrl.trim().isNotEmpty
+        ? provider.baseUrl.trim()
+        : (isAnthropic ? 'https://api.anthropic.com' : 'https://api.deepseek.com');
+    final base = rawBase.endsWith('/') ? rawBase.substring(0, rawBase.length - 1) : rawBase;
+    final uri = isAnthropic
+        ? Uri.parse(base.endsWith('/v1') ? '$base/messages' : '$base/v1/messages')
+        : Uri.parse(base.endsWith('/v1') ? '$base/chat/completions' : '$base/v1/chat/completions');
+
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
+    try {
+      final req = await client.postUrl(uri).timeout(const Duration(seconds: 15));
+      req.headers.set(HttpHeaders.contentTypeHeader, 'application/json; charset=utf-8');
+      if (isAnthropic) {
+        req.headers.set('x-api-key', apiKey);
+        req.headers.set('anthropic-version', '2023-06-01');
+        req.write(jsonEncode({
+          'model': modelId,
+          'max_tokens': maxTokens,
+          'temperature': temperature,
+          'system': system,
+          'messages': [
+            {'role': 'user', 'content': user},
+          ],
+        }));
+      } else {
+        req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $apiKey');
+        req.write(jsonEncode({
+          'model': modelId,
+          'max_tokens': maxTokens,
+          'temperature': temperature,
+          'messages': [
+            {'role': 'system', 'content': system},
+            {'role': 'user', 'content': user},
+          ],
+        }));
+      }
+      final resp = await req.close().timeout(const Duration(seconds: 40));
+      final body = await resp.transform(utf8.decoder).join().timeout(const Duration(seconds: 40));
+      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        showToast('请求失败（HTTP ${resp.statusCode}），请检查模型配置');
+        return null;
+      }
+      final decoded = jsonDecode(body);
+      if (decoded is! Map) return null;
+      if (isAnthropic) {
+        final content = decoded['content'];
+        if (content is List) {
+          return content
+              .whereType<Map>()
+              .map((e) => (e['text'] ?? '').toString())
+              .where((s) => s.isNotEmpty)
+              .join('\n')
+              .trim();
+        }
+      } else {
+        final choices = decoded['choices'];
+        if (choices is List && choices.isNotEmpty && choices.first is Map) {
+          final msg = (choices.first as Map)['message'];
+          if (msg is Map && msg['content'] != null) {
+            return msg['content'].toString().trim();
+          }
+        }
+      }
+      return null;
+    } catch (_) {
+      showToast('请求超时或网络异常，请稍后重试');
+      return null;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  /// 按需将 AI 思考过程翻译为自然中文（缓存由 UI 层持有，不阻塞流式输出）。
+  Future<String?> translateThinkingText(String rawThinking) {
+    final clipped = rawThinking.length > 6000
+        ? rawThinking.substring(0, 6000)
+        : rawThinking;
+    return runLightweightAiTask(
+      system: '你是专业翻译助手。请将用户的 AI 思考过程准确翻译成自然流畅的简体中文，保留书名、角色名、代码标识与工具名原文，只输出译文。',
+      user: clipped,
+      maxTokens: 2048,
+      temperature: 0.1,
+    );
+  }
+
+  /// 阅读页划词改写：传入选中片段、前后上下文、指令及角色口吻锚点，仅返回替换后的片段正文。
+  Future<String?> rewriteReaderPassage({
+    required String selectedText,
+    required String beforeContext,
+    required String afterContext,
+    required String instruction,
+  }) {
+    final voiceHint = characters
+        .take(6)
+        .map((c) => '${c.name}（${c.roleSummary}；${c.voiceStyle}）')
+        .where((s) => s.trim().isNotEmpty)
+        .join('、');
+    final buffer = StringBuffer()
+      ..writeln('【前文语境】\n${beforeContext.isEmpty ? '（段首）' : beforeContext}\n')
+      ..writeln('【待改写片段】\n$selectedText\n')
+      ..writeln('【后文语境】\n${afterContext.isEmpty ? '（段尾）' : afterContext}\n');
+    if (voiceHint.isNotEmpty) {
+      buffer.writeln('【主要角色与口吻约束】\n$voiceHint\n');
+    }
+    buffer.writeln('【作者修改要求】\n$instruction');
+    return runLightweightAiTask(
+      system: '你是资深中文商业网文编辑。只改写【待改写片段】，保持与前后文无缝衔接、符合角色口吻与网文节奏，不擅自改写未提及的核心事实与时间线；只输出改写后的纯文本片段，不要加引号、标题或解释。',
+      user: buffer.toString(),
+      maxTokens: 1600,
+      temperature: 0.65,
+    );
+  }
+
+  /// 检测手动或划词改稿是否涉及剧情事实/设定变动（先做确定性关键词/实体变动检测）。
+  bool detectSettingChangeRisk(String originalText, String revisedText) {
+    if (originalText.trim() == revisedText.trim()) return false;
+    final normOld = originalText.trim();
+    final normNew = revisedText.trim();
+    // 1. 检查关键数字/时间锚点变化（如“三年前”->“七年前”）
+    final numRe = RegExp(r'([一二三四五六七八九十百千万两\d]+(?:年|月|日|天|岁|章|重|阶|层|枚|块|两|贯))');
+    final oldNums = numRe.allMatches(normOld).map((m) => m.group(0)!).toSet();
+    final newNums = numRe.allMatches(normNew).map((m) => m.group(0)!).toSet();
+    if (oldNums.length != newNums.length || !oldNums.containsAll(newNums)) {
+      return true;
+    }
+    // 2. 检查已知角色名是否增删（可能涉及出场/归属变更）
+    for (final ch in characters) {
+      final name = ch.name.trim();
+      if (name.length < 2) continue;
+      if (normOld.contains(name) != normNew.contains(name)) {
+        return true;
+      }
+    }
+    // 3. 检查强事实词变更（死亡/背叛/身份/毁坏/获得等）
+    const factMarkers = ['死', '杀', '亡', '毁', '碎', '丢', '失', '得', '赠', '叛', '师', '父', '母', '秘', '印', '契'];
+    for (final m in factMarkers) {
+      if (normOld.contains(m) != normNew.contains(m)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// 将作者满意的改写片段存为 Few-Shot 文风样本（同步写入 PlotPilot Voice Vault）。
+  Future<bool> saveStyleSample({
+    required int chapterNumber,
+    required String aiOriginal,
+    required String authorRefined,
+    String sceneType = 'general',
+  }) async {
+    final lg = liveGateway;
+    if (lg == null) {
+      showToast('仅真机连接后端后可保存文风样本');
+      return false;
+    }
+    try {
+      final id = await lg.plotpilot.addVoiceSample(
+        novelId: activeNovelId,
+        chapterNumber: chapterNumber,
+        aiOriginal: aiOriginal,
+        authorRefined: authorRefined,
+        sceneType: sceneType,
+      );
+      showToast(id != null ? '已存为文风样本，后续章节会自动参考' : '文风样本已提交');
+      return true;
+    } catch (_) {
+      showToast('保存文风样本失败，请确认引擎运行中');
+      return false;
+    }
+  }
+
+  /// 触发下游演化快照真实重建（Level 3）。
+  Future<void> triggerEvolutionReplayFrom(int chapterNumber) async {
+    final lg = liveGateway;
+    if (lg == null) return;
+    try {
+      final res = await lg.plotpilot.replayEvolutionFrom(activeNovelId, chapterNumber);
+      final rebuilt = (res['rebuilt_chapters'] as List?)?.length ?? 0;
+      showToast(rebuilt > 0 ? '已重建 $rebuilt 章下游演化快照' : '已标记下游快照待重算');
+      unawaited(_refreshPlotPilotState());
+    } catch (_) {
+      showToast('下游重算失败，请稍后重试');
+    }
   }
 
   @override

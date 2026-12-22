@@ -1368,4 +1368,42 @@ class PlotPilotClient {
     };
     return controller.stream;
   }
+
+  /// 保存一条作者亲修的文风 Few-Shot 样本到 PlotPilot Voice Vault。
+  Future<String?> addVoiceSample({
+    required String novelId,
+    required int chapterNumber,
+    required String aiOriginal,
+    required String authorRefined,
+    String sceneType = 'general',
+  }) async {
+    final res = await _request(
+      'POST',
+      '/api/v1/novels/${_enc(novelId)}/voice/samples',
+      body: {
+        'ai_original': aiOriginal,
+        'author_refined': authorRefined,
+        'chapter_number': chapterNumber,
+        'scene_type': sceneType,
+      },
+    );
+    if (res is Map) {
+      return res['sample_id']?.toString();
+    }
+    return null;
+  }
+
+  /// 触发从指定章节开始真实重建下游演化快照。
+  Future<Map<String, dynamic>> replayEvolutionFrom(
+    String novelId,
+    int chapterNumber, {
+    String branchId = 'main',
+  }) async {
+    final res = await _request(
+      'POST',
+      '/api/v1/novels/${_enc(novelId)}/evolution/replay-from/$chapterNumber',
+      body: {'branch_id': branchId},
+    );
+    return res is Map ? Map<String, dynamic>.from(res) : <String, dynamic>{};
+  }
 }
